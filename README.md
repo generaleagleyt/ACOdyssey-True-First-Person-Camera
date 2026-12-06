@@ -1,13 +1,10 @@
 # True First Person Camera
 
-A first-person camera for Assassin's Creed Odyssey (Steam 1.5.6): the camera sits in the player's head and follows
-it through every animation, while the view direction stays the player's (mouse / stick). An `.asi` plugin for the
-Ultimate ASI Loader. Settings in `plugins\TrueFirstPersonCamera.ini`, changed live by the
-ACO Mod Menu if it is installed.
+A first person camera mod for Odyssey. The player body is visible at all times. The camera is attached to the head of the player character, meaning it follows it through every animation. That includes running, fighting, archery, sneaking, riding a horse, swimming and sailing. The view direction in not affected so you can look around freely. F3 switches it on and off.
 
-F3 switches it on and off. PageUp / PageDown pick the head bone by hand (normally not needed).
+For players: released on Nexus: [True First Person Camera](https://www.nexusmods.com/assassinscreedodyssey/mods/519)
 
-## How it works
+## How it works (technical)
 
 - **The camera hook** (`src/camhook.cpp`): the game's camera code copies each camera object's final position (+0x60),
   rotation (+0x70) and field of view (+0x80) into the copy that is drawn. The plugin finds those 18 bytes by pattern
@@ -96,18 +93,6 @@ dialogue: cuts to narrow lenses, the head turning, the right mouse button held a
 stand-in's raw input; first person along the head's front, or the game's shots with `DialogueFirstPerson=0`); what each
 one sets up and expects is described at its code. `[Test] PickAfter=<s>` in the ini presses PageUp once (the
 `pick` test). The print-type tests start on another bone on purpose, so their first "head camera" check reads FAIL.
-
-## Known issues and ideas
-
-- Crouched with a drawn bow, the bow points above the crosshair (arrows still land on it): the game poses the bow
-  for its own camera over the shoulder. A fix would turn the arm / bow bones, which the mod does not touch yet.
-- After a dodge roll right next to a wall the camera can sit low for a moment.
-- Riding is told by speed alone (7-9 m/s and up), so a slow trot keeps the running distance.
-- Some scenery (columns, statues, market-stall cloth) is dithered out where it is close to the camera, e.g. while
-  climbing it: the game's own near-camera fade for those objects (buildings don't have it). Not switched off yet.
-- Not done: hiding the head / helmet (the game's own "hide helmet" switch); dialogue and cutscene cameras within
-  15 m of the player are moved too.
-
 ## Licence
 
 MIT (see `LICENSE`). Built with Dear ImGui (MIT) and MinHook (BSD 2-clause).
