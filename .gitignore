@@ -1,0 +1,13 @@
+# Build output and release zips
+build/
+dist/
+
+# Downloaded libraries (scripts/fetch-deps.ps1 gets them into the kit copy)
+external/
+kit/external/
+
+# Local only
+CHANGELOG.txt
+
+# Ships inside the release zip (goes to Nexus, not GitHub)
+release/README.txt
