@@ -4,15 +4,16 @@
 // while the drawn camera is within 0.5 m of the head, like the game.
 //
 // Usage: HeadCamTest.exe <plugin folder> <seconds> [aim | aimgame | pick | zoom | hold | print | freeze | aimclear |
-//        stale | fov | step | arrow | autodef | ride | swim | talk | talkgame]   (each mode's setup and checks are described where it is set below)
+//        stale | fov | step | arrow | airkill | ride | swim | talk | talkgame | nolist]   (each mode's setup and checks are described where it is set below)
 // Prints the camera's drawn position at a few moments and "head camera ... OK/FAIL". With "aim" the game "aims" from
 // 16 to 22 s (its field of view drops from 1.0 to 0.8) and the drawn camera must sit on the game's aim line at 20 s
 // (x 100, z 51.6: straight ahead of the game camera) with AimShift=1: "aim line OK/FAIL". "aimgame" (AimShift=0,
 // AimGameCamera=1): the same aiming, but the game camera's own position (+0x60) must be on the head camera's line
 // of view, AimBack (1 m) behind it: (100.59, 199.10, 51.77).
-// "pick" ([Test] PickAfter=8, no head bone saved; the built-in fingerprint finds nothing here): one PageUp picks body bone 37 (nearest the head) with no offset; the drawn camera
-// must sit on it (100.55, 200.10, 51.70) from 12 s on, also after the rebuild at 18 s, and after the body skeleton
-// is rebuilt somewhere else at 20 s with its bones renumbered (the head bone becomes 12; 37 becomes a shoulder bone).
+// "pick" ([Test] PickAfter=8, PickPresses=2; the bone list only through the character's skeleton component): two
+// PageUps step from the head (37) to bones 38 and 39; the drawn camera must sit on 39 (100.00, 200.10, 51.56) from
+// 12 s on, also after the rebuild at 18 s, and after the body skeleton is rebuilt somewhere else at 20 s with its bones
+// renumbered (the head becomes 12, bone 39 becomes 13; the bone list says so); the ini must keep BoneId=10000027.
 #include <windows.h>
 
 #include <cmath>
@@ -22,6 +23,39 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+
+// The full-body skeleton's bones as the game lays them out: 0x20 bytes each, position (x, y, z, 0) then rotation
+// (x, y, z, w). E(c, i)[k] reads them in the order the tests were written in: k 0..3 the rotation, 4..6 the position.
+struct BoneRef {
+    uint8_t* b;
+    float& operator[](int k) const { return reinterpret_cast<float*>(b)[k < 4 ? 4 + k : k - 4]; }
+};
+static BoneRef E(uint8_t* c, int i) { return {c + i * 0x20}; }
+// v turned by quaternion q (x, y, z, w)
+static void RotQ(const BoneRef& q, const float v[3], float out[3]) {
+    const float x = q[0], y = q[1], z = q[2], w = q[3];
+    const float tx = 2 * (y * v[2] - z * v[1]), ty = 2 * (z * v[0] - x * v[2]), tz = 2 * (x * v[1] - y * v[0]);
+    out[0] = v[0] + w * tx + (y * tz - z * ty), out[1] = v[1] + w * ty + (z * tx - x * tz), out[2] = v[2] + w * tz + (x * ty - y * tx);
+}
+// The game's bone list (main.cpp kCompBoneList): at +0x38 {u32 bone ID, u16 number, u16} sorted by ID, at +0x40 the
+// count << 17 (low bits: other flags). Bone k's ID here: the head's real one for 37, else 0x10000000 + k; num[k] = its
+// number now.
+constexpr int kListBones = 64;
+constexpr uint32_t kHeadId = 0x07C159A2;
+static uint32_t BoneIdOf(int k) { return k == 37 ? kHeadId : 0x10000000u + k; }
+static void WriteList(uint8_t* x, const int* num) {
+    uint8_t* e = *reinterpret_cast<uint8_t**>(x + 0x38);
+    int j = 0;
+    auto put = [&](int k) {
+        *reinterpret_cast<uint32_t*>(e + j * 8) = BoneIdOf(k);
+        *reinterpret_cast<uint16_t*>(e + j * 8 + 4) = static_cast<uint16_t>(num[k]);
+        ++j;
+    };
+    put(37);  // (the head's ID is the lowest)
+    for (int k = 0; k < kListBones; ++k)
+        if (k != 37) put(k);
+    *reinterpret_cast<uint32_t*>(x + 0x40) = (static_cast<uint32_t>(kListBones) << 17) | 0x5A;
+}
 
 #pragma section(".hcsite", read, execute)
 // push rsi; push rdi; sub rsp,28h; mov rsi,rcx; movaps xmm0,[rsi+60h]; movaps xmm1,[rsi+70h]; lea rdi,[rsi+0A0h];
@@ -78,6 +112,10 @@ static void SetMatrix(float* m, float x, float y, float z) {
 static volatile float g_rideSpeed = 0.0f, g_rideRel = 0.0f;
 // "swim": the character (and the game's camera) rises at this speed; g_rideRelZ = the drawn camera's z minus the feet's
 static volatile float g_riseSpeed = 0.0f, g_rideRelZ = 0.0f;
+// "airkill": the feet bob up and down at up to 7.5 m/s (falling, as in an air assassination) while
+// g_bob is set, and the game's camera is put g_farY m behind the feet (0 = left alone) right before each copy
+static volatile bool g_bob = false;
+static volatile float g_farY = 0.0f;
 static bool g_fadeSim = false;     // "stale": the game sets the player's fade amount to 0 before each camera frame
 static int g_fadeOnes = 0, g_fadeN = 0;
 static DWORD WINAPI CameraThread(LPVOID) {
@@ -99,6 +137,16 @@ static DWORD WINAPI CameraThread(LPVOID) {
             reinterpret_cast<float*>(g_cam)[0x68 / 4] += step;
         }
         last = qn;
+        if (g_bob) {
+            const double t = static_cast<double>(qn.QuadPart) / qf.QuadPart;
+            reinterpret_cast<float*>(g_char + 0x20)[14] = kRoot[2] + 0.3f * static_cast<float>(std::sin(t * 6.2831853 / 0.25));
+        } else if (reinterpret_cast<float*>(g_char + 0x20)[14] != kRoot[2] && g_riseSpeed <= 0) {
+            reinterpret_cast<float*>(g_char + 0x20)[14] = kRoot[2];
+        }
+        if (g_farY > 0) {
+            float* c = reinterpret_cast<float*>(g_cam);
+            c[0x60 / 4] = kRoot[0], c[0x64 / 4] = kRoot[1] - g_farY, c[0x68 / 4] = kRoot[2] + 1.6f;
+        }
         if (g_fadeSim) *reinterpret_cast<float*>(g_char + 0xAC) = 0.0f;
         fn(g_cam);
         g_rideRel = reinterpret_cast<float*>(g_cam + 0x90)[1] - reinterpret_cast<float*>(g_char + 0x20)[13];
@@ -135,9 +183,6 @@ int wmain(int argc, wchar_t** argv) {
     const bool clearTest = argc > 3 && _wcsicmp(argv[3], L"aimclear") == 0;
     // print + at 10 s the whole body rises 20 cm (a step): the camera's height follows smoothly (StepSmooth 0.10 s)
     const bool stepTest = argc > 3 && _wcsicmp(argv[3], L"step") == 0;
-    // "autodef": no head bone and no fingerprint in the ini; the 16 bones around 37 sit as in the plugin's built-in
-    // fingerprint (taken in the game), so the plugin must find 37 by itself
-    const bool autoDefTest = argc > 3 && _wcsicmp(argv[3], L"autodef") == 0;
     // "ride": print setup (bone 37, no swap); 10 s running at 5 m/s (Forward 0.10 in front), from 12.5 s 12 m/s (a
     // galloping horse: ForwardRide, 0.40 in the test's ini)
     const bool rideTest = argc > 3 && _wcsicmp(argv[3], L"ride") == 0;
@@ -156,11 +201,19 @@ int wmain(int argc, wchar_t** argv) {
     // stays turned down. "talkgame": the same with DialogueFirstPerson=0 (the game's own dialogue shots are drawn).
     const bool talkGameTest = argc > 3 && _wcsicmp(argv[3], L"talkgame") == 0;
     const bool talkTest = talkGameTest || (argc > 3 && _wcsicmp(argv[3], L"talk") == 0);
-    const bool printTest = autoDefTest || stepTest || freezeTest || clearTest || (argc > 3 && _wcsicmp(argv[3], L"print") == 0);  // wrong number + 37's print
+    const bool printTest = stepTest || freezeTest || clearTest || (argc > 3 && _wcsicmp(argv[3], L"print") == 0);  // 12 and 37 swap at 8 s
     // aimgame + from 18 to 20.6 s the game camera flies off at 12 m/s (the predator arrow), then comes back (2.6 m)
+    // (0.1.1: the game zooms to 0.32 - the predator arrow's own aim view - from 16.5 to 17.5 s; only after that view is
+    // a far camera handed to the game)
     const bool arrowTest = argc > 3 && _wcsicmp(argv[3], L"arrow") == 0;
-    const bool aimGameTest = zoomTest || arrowTest || (argc > 3 && _wcsicmp(argv[3], L"aimgame") == 0);
+    // "airkill" (0.1.1): aimgame's narrowed view (0.8, no predator zoom), the feet bobbing fast from 16 to 19 s (a fall),
+    // the game's camera 6.5 m out from 18 to 20.6 s (an air assassination): the drawn camera must stay on the head at
+    // 18.6 s and at 20.3 s (the feet still for 1.3 s by then: the "not the arrow" decision holds), and at 21.5 s
+    const bool airKillTest = argc > 3 && _wcsicmp(argv[3], L"airkill") == 0;
+    const bool aimGameTest = zoomTest || arrowTest || airKillTest || (argc > 3 && _wcsicmp(argv[3], L"aimgame") == 0);
     const bool pickTest = argc > 3 && _wcsicmp(argv[3], L"pick") == 0;
+    // "nolist": UseBodyHead=1, but no bone list either way: the 12-bone skeleton search must take over (head camera OK)
+    const bool noListTest = argc > 3 && _wcsicmp(argv[3], L"nolist") == 0;
     const bool bodyTest = pickTest;  // (0.4.0's "body" mode tested the hood learning, removed in 0.1.0)
     auto alloc = [](size_t n) { return static_cast<uint8_t*>(VirtualAlloc(nullptr, n, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)); };
     g_char = alloc(0x2000), g_comp = alloc(0x1000), g_bones = alloc(0x4000), g_cam = alloc(0x1000);
@@ -175,36 +228,44 @@ int wmain(int argc, wchar_t** argv) {
     uint8_t* decoy = alloc(0x1000);
     for (int i = 0; i < 8; ++i) SetMatrix(reinterpret_cast<float*>(decoy + i * 64), kRoot[0], kRoot[1], kRoot[2] + 0.2f * i);
     *reinterpret_cast<uint8_t**>(g_char + 0x188) = decoy;
-    // the full-body skeleton: character +0x158 -> A +0x158 -> B +0x158 -> C, C +0x10: 40 x quaternion + position
-    // (model space). Bone 37 sits 4 cm beside and 7 cm below the head (59 of the skeleton above), turned 90 degrees.
+    // the full-body skeleton: character +0x158 -> A +0x158 -> B +0x158 -> C: 40 x position + quaternion (model space).
+    // Bone 37 is the head, turned 90 degrees about Z; the camera's spot is 0.139 m along its +X (main.cpp kHeadTop):
+    // (0.55, 0, 1.70), 4 cm beside and 7 cm below the head of the 12-bone skeleton above (its bone 59).
     uint8_t *bodyA = alloc(0x1000), *bodyB = alloc(0x1000), *bodyC = alloc(0x2000);
     *reinterpret_cast<const uint64_t**>(bodyA) = kFakeVtable;
     *reinterpret_cast<uint8_t**>(g_char + 0x158) = bodyA;
     *reinterpret_cast<uint8_t**>(bodyA + 0x158) = bodyB;
     *reinterpret_cast<uint8_t**>(bodyB + 0x158) = bodyC;
     for (int i = 0; i < 40; ++i) {
-        float* e = reinterpret_cast<float*>(bodyC + 0x10 + i * 0x20);
+        const BoneRef e = E(bodyC, i);
         e[0] = e[1] = e[2] = 0, e[3] = 1.0f, e[4] = 0, e[5] = 0, e[6] = 0.04f * i, e[7] = 0;
-        if (i == 37) e[2] = 0.70710678f, e[3] = 0.70710678f, e[4] = 0.55f, e[6] = 1.70f;
+        if (i == 37) e[2] = 0.70710678f, e[3] = 0.70710678f, e[4] = 0.55f, e[5] = -0.139f, e[6] = 1.70f;
     }
-    // the plugin's built-in fingerprint (main.cpp kDefaultPrint)
-    static const float kDefPrint[16][3] = {
-        {-0.0339f, 0.0053f, -0.0016f}, {-0.0018f, 0.0464f, 0.0000f}, {0.0234f, 0.0456f, -0.0566f}, {0.0234f, 0.0456f, 0.0566f},
-        {-0.0127f, 0.0679f, -0.0382f}, {-0.0125f, 0.0683f, 0.0387f}, {0.0570f, -0.0019f, -0.0567f}, {0.0570f, -0.0019f, 0.0567f},
-        {0.0624f, 0.0349f, -0.0410f}, {0.0624f, 0.0349f, 0.0410f}, {-0.0319f, 0.0619f, -0.0501f}, {-0.0314f, 0.0623f, 0.0501f},
-        {-0.0208f, 0.0840f, -0.0000f}, {-0.0254f, 0.0740f, 0.0375f}, {-0.0253f, 0.0742f, -0.0374f}, {0.0172f, 0.0137f, -0.0847f}};
-    if (printTest || rideTest || swimTest || talkTest) {  // 16 bones around bone 37: local (a, b, c) -> model 37 + (-b, a, c) (turned 90 degrees about Z)
+    if (printTest || rideTest || swimTest || talkTest) {  // 16 bones around the camera's spot (they move with the head)
         for (int k = 0; k < 16; ++k) {
-            float a = 0.03f * (k % 4) - 0.045f, b = 0.03f * (k / 4) - 0.045f, c = 0.02f + 0.005f * k;
-            if (autoDefTest) a = kDefPrint[k][0], b = kDefPrint[k][1], c = kDefPrint[k][2];
-            float* e = reinterpret_cast<float*>(bodyC + 0x10 + (40 + k) * 0x20);
+            const float a = 0.03f * (k % 4) - 0.045f, b = 0.03f * (k / 4) - 0.045f, c = 0.02f + 0.005f * k;
+            const BoneRef e = E(bodyC, 40 + k);
             e[0] = e[1] = e[2] = 0, e[3] = 1.0f, e[4] = 0.55f - b, e[5] = a, e[6] = 1.70f + c, e[7] = 0;
         }
     }
     if (clearTest) {  // bone 60: behind the head (a quiver?)
-        float* e = reinterpret_cast<float*>(bodyC + 0x10 + 60 * 0x20);
+        const BoneRef e = E(bodyC, 60);
         e[0] = e[1] = e[2] = 0, e[3] = 1.0f, e[4] = 0.55f, e[5] = -0.95f, e[6] = 1.70f, e[7] = 0;
     }
+    // The bone list, through the character's skeleton component ([character +0x98][byte character +0x1C2] +0x2B0)
+    // and through B +0x140 (the pick test: the component only)
+    static int listNum[kListBones];
+    for (int k = 0; k < kListBones; ++k) listNum[k] = k;
+    uint8_t *boneList = alloc(0x1000), *comps = alloc(0x1000), *skelComp = alloc(0x1000);
+    *reinterpret_cast<uint8_t**>(boneList + 0x38) = alloc(0x1000);
+    WriteList(boneList, listNum);
+    if (!noListTest) *reinterpret_cast<uint8_t**>(g_char + 0x98) = comps;
+    g_char[0x1C2] = 3;
+    *reinterpret_cast<uint8_t**>(comps + 3 * 8) = skelComp;
+    *reinterpret_cast<uint8_t**>(skelComp + 0x2B0) = boneList;
+    if (!pickTest && !noListTest) *reinterpret_cast<uint8_t**>(bodyB + 0x140) = boneList;
+    const std::wstring testIni = dir + L"\\TrueFirstPersonCamera.ini";
+    if (pickTest) WritePrivateProfileStringW(L"HeadCam", L"BoneId", L"", testIni.c_str());  // (the last run saved one)
     float* cam = reinterpret_cast<float*>(g_cam);
     cam[0x60 / 4] = kRoot[0], cam[0x64 / 4] = kRoot[1] - 3.0f, cam[0x68 / 4] = kRoot[2] + 1.6f, cam[0x6C / 4] = 1.0f;
     cam[0x70 / 4] = 0, cam[0x74 / 4] = 0, cam[0x78 / 4] = 0, cam[0x7C / 4] = 1.0f;  // identity rotation (x,y,z,w)
@@ -239,11 +300,17 @@ int wmain(int argc, wchar_t** argv) {
     bool clearCamOk = false, clearCamSeen = false, fwdMoved = false, fwdOk = false;
     bool frozenOk = false, frozenSeen = false;
     static float base[56][8];
-    for (int i = 0; i < 56; ++i) std::memcpy(base[i], bodyC + 0x10 + i * 0x20, 32);
+    for (int i = 0; i < 56; ++i)
+        for (int k = 0; k < 8; ++k) base[i][k] = E(bodyC, i)[k];
     bool fovWideOk = false, fovZoomOk = false;
     bool stepUp = false, stepEarly = false, stepLate = false, stepEarlyOk = false, stepLateOk = false;
     bool arrowMid = false, arrowEnd = false, arrowBack = false, arrowMidOk = false, arrowBackOk = false;
     bool arrowFar = false, arrowFarOk = false;
+    int airStep = 0;
+    bool airMidOk = false, airLateOk = false, airBackOk = false;
+    auto onHead = [](const float* d, float tol) {
+        return std::fabs(d[0] - 100.59f) < tol && std::fabs(d[1] - 200.10f) < tol && std::fabs(d[2] - 51.77f) < tol;
+    };
     bool zoomOk = false, holdOk = false, printOk = true, printSeen = false, moved = false;
     bool ok = false, aimOk = false, aimGameOk = false, bodyOk = true, bodySeen = false, rebuilt = false, renumbered = false;
     while (GetTickCount64() - t0 < static_cast<ULONGLONG>(seconds) * 1000) {
@@ -254,23 +321,25 @@ int wmain(int argc, wchar_t** argv) {
         }
         if (pickTest && !renumbered && GetTickCount64() - t0 >= 20000) {
             renumbered = true;
-            uint8_t* c2 = alloc(0x2000);
-            for (int i = 0; i < 40; ++i) {
-                const int from = i == 12 ? 37 : i == 37 ? 12 : i;
-                std::memcpy(c2 + 0x10 + i * 0x20, bodyC + 0x10 + from * 0x20, 0x20);
-            }
-            float* sh = reinterpret_cast<float*>(c2 + 0x10 + 37 * 0x20);  // 37 now: a shoulder, 15 cm to the left
-            sh[0] = sh[1] = sh[2] = 0, sh[3] = 1.0f, sh[4] = 0.40f, sh[5] = 0, sh[6] = 1.40f;
+            uint8_t *c2 = alloc(0x2000), *list2 = alloc(0x1000);
+            *reinterpret_cast<uint8_t**>(list2 + 0x38) = alloc(0x1000);
+            auto other = [](int i) { return i == 12 ? 37 : i == 37 ? 12 : i == 13 ? 39 : i == 39 ? 13 : i; };
+            for (int i = 0; i < kListBones; ++i) std::memcpy(c2 + i * 0x20, bodyC + other(i) * 0x20, 0x20);
+            for (int k = 0; k < kListBones; ++k) listNum[k] = other(k);
+            WriteList(list2, listNum);
             *reinterpret_cast<uint8_t**>(bodyB + 0x158) = c2;
-            std::printf("t=20s the body skeleton is rebuilt elsewhere, its bones renumbered\n");
+            *reinterpret_cast<uint8_t**>(skelComp + 0x2B0) = list2;
+            std::printf("t=20s the body skeleton is rebuilt elsewhere, its bones renumbered (head 37 -> 12, 39 -> 13)\n");
         }
         if (printTest && !swapped && GetTickCount64() - t0 >= 8000) {
             swapped = true;
             uint8_t tmp[0x20];
-            std::memcpy(tmp, bodyC + 0x10 + 12 * 0x20, 0x20);
-            std::memcpy(bodyC + 0x10 + 12 * 0x20, bodyC + 0x10 + 37 * 0x20, 0x20);
-            std::memcpy(bodyC + 0x10 + 37 * 0x20, tmp, 0x20);
-            std::printf("t=8s the body skeleton is rebuilt in place: bones 12 and 37 swap\n");
+            std::swap(listNum[12], listNum[37]);
+            WriteList(boneList, listNum);
+            std::memcpy(tmp, bodyC + 12 * 0x20, 0x20);
+            std::memcpy(bodyC + 12 * 0x20, bodyC + 37 * 0x20, 0x20);
+            std::memcpy(bodyC + 37 * 0x20, tmp, 0x20);
+            std::printf("t=8s the body skeleton is rebuilt in place: bones 12 and 37 swap (the bone list says so)\n");
         }
         if (freezeTest) {  // everything moves a little every step; from 10 s bone 37 stops, the rest sinks 30 cm
             const ULONGLONG ms = GetTickCount64() - t0;
@@ -278,7 +347,7 @@ int wmain(int argc, wchar_t** argv) {
             const float drop = staleTest ? 0.0f : 0.3f * std::clamp((static_cast<float>(ms) - 10000.0f) / 2000.0f, 0.0f, 1.0f);
             for (int i = 0; i < 56; ++i) {
                 if ((i == 37 || staleTest) && ms >= 10000) continue;
-                float* e = reinterpret_cast<float*>(bodyC + 0x10 + i * 0x20);
+                const BoneRef e = E(bodyC, i);
                 e[4] = base[i][4] + wig, e[6] = base[i][6] - drop;
             }
         }
@@ -287,7 +356,7 @@ int wmain(int argc, wchar_t** argv) {
             const float* d = reinterpret_cast<float*>(g_cam + 0x90);
             if (!stepUp && ms >= 10000) {
                 stepUp = true;
-                for (int i = 0; i < 56; ++i) reinterpret_cast<float*>(bodyC + 0x10 + i * 0x20)[6] += 0.20f;
+                for (int i = 0; i < 56; ++i) E(bodyC, i)[6] += 0.20f;
                 std::printf("t=10s the body rises 20 cm (a step)\n");
             }
             if (stepUp && !stepEarly && ms >= 10050) {
@@ -299,6 +368,33 @@ int wmain(int argc, wchar_t** argv) {
                 stepLate = true;
                 stepLateOk = std::fabs(d[2] - 51.90f) < 0.01f;
                 std::printf("t=10.7s drawn camera z %.3f (risen: 51.900)\n", d[2]);
+            }
+        }
+        if (airKillTest) {
+            const ULONGLONG ms = GetTickCount64() - t0;
+            const float* d = reinterpret_cast<float*>(g_cam + 0x90);
+            g_bob = ms >= 16000 && ms < 19000;
+            g_farY = ms >= 18000 && ms < 20600 ? 6.5f : 0.0f;
+            if (ms >= 20600 && airStep <= 0) {
+                airStep = 1;
+                cam[0x60 / 4] = kRoot[0], cam[0x64 / 4] = kRoot[1] - 2.0f, cam[0x68 / 4] = kRoot[2] + 1.6f;
+            }
+            if (ms >= 18600 && airStep == 0 && ms < 18800) {
+                airStep = -1;
+                airMidOk = onHead(d, 0.6f);
+                std::printf("t=18.6s drawn camera %.3f %.3f %.3f, the game's %.2f m out (on the head: 100.59 200.10 51.77, "
+                            "within 0.6 m while the feet bob)\n", d[0], d[1], d[2], kRoot[1] - cam[0x64 / 4]);
+            }
+            if (ms >= 20300 && airStep == -1 && ms < 20500) {
+                airStep = -2;
+                airLateOk = onHead(d, 0.3f);
+                std::printf("t=20.3s drawn camera %.3f %.3f %.3f (the feet still 1.3 s, the game's camera still out: on the "
+                            "head)\n", d[0], d[1], d[2]);
+            }
+            if (ms >= 21500 && airStep == 1 && ms < 21700) {
+                airStep = 2;
+                airBackOk = onHead(d, 0.01f);
+                std::printf("t=21.5s drawn camera %.3f %.3f %.3f (on the head: 100.590 200.100 51.770)\n", d[0], d[1], d[2]);
             }
         }
         if (arrowTest) {
@@ -358,7 +454,7 @@ int wmain(int argc, wchar_t** argv) {
             const float want = ms >= 18000 ? 1.70f : ms >= 14000 ? -0.40f : ms >= 10000 ? 0.25f : 1.70f;
             if (want != swimSet) {  // the head bone and its 16 neighbours move together
                 for (int i = 37; i < 56; ++i)
-                    if (i == 37 || i >= 40) reinterpret_cast<float*>(bodyC + 0x10 + i * 0x20)[6] += want - swimSet;
+                    if (i == 37 || i >= 40) E(bodyC, i)[6] += want - swimSet;
                 swimSet = want;
                 const bool water = want < 1.0f;
                 cam[0x64 / 4] = kRoot[1] - (water ? 5.5f : 3.0f);
@@ -417,18 +513,21 @@ int wmain(int argc, wchar_t** argv) {
                 const float x = dq[0], y = dq[1], z = dq[2], w = dq[3];
                 out[0] = 2 * (x * y - w * z), out[1] = 1 - 2 * (x * x + z * z), out[2] = 2 * (y * z + w * x);
             };
-            // the head (bone 37) and its 16 neighbours turn about Z around bone 37 (deg > 0: to the left)
+            // the head (bone 37) and its 16 neighbours turn about Z around the camera's spot (deg > 0: to the left)
             auto turnHead = [&](float deg) {
                 const float a = deg * 3.14159265f / 180.0f, c = std::cos(a), s = std::sin(a);
-                const float* h = reinterpret_cast<float*>(bodyC + 0x10 + 37 * 0x20);
-                const float hx = h[4], hy = h[5];
+                const BoneRef h = E(bodyC, 37);
+                static const float kTop[3] = {0.139f, 0, 0};
+                float top[3];
+                RotQ(h, kTop, top);
+                const float hx = h[4] + top[0], hy = h[5] + top[1];
                 for (int i = 37; i < 56; ++i) {
                     if (i != 37 && i < 40) continue;
-                    float* e = reinterpret_cast<float*>(bodyC + 0x10 + i * 0x20);
+                    const BoneRef e = E(bodyC, i);
                     const float x = e[4] - hx, y = e[5] - hy;
                     e[4] = hx + c * x - s * y, e[5] = hy + s * x + c * y;
                 }
-                float* e = reinterpret_cast<float*>(bodyC + 0x10 + 37 * 0x20);
+                const BoneRef e = E(bodyC, 37);
                 const float rz = std::sin(a / 2), rw = std::cos(a / 2);  // (0, 0, rz, rw) * q
                 const float x = e[0], y = e[1], z = e[2], w = e[3];
                 e[0] = rw * x - rz * y, e[1] = rw * y + rz * x, e[2] = rw * z + rz * w, e[3] = rw * w - rz * z;
@@ -566,7 +665,7 @@ int wmain(int argc, wchar_t** argv) {
         if (clearTest && !fwdMoved && GetTickCount64() - t0 >= 22000) {
             fwdMoved = true;
             for (int i = 37; i < 56; ++i)
-                if (i == 37 || i >= 40) reinterpret_cast<float*>(bodyC + 0x10 + i * 0x20)[5] += 0.30f;
+                if (i == 37 || i >= 40) E(bodyC, i)[5] += 0.30f;
             std::printf("t=22s aiming ends and the head moves 30 cm forward\n");
         }
         if (clearTest && fwdMoved && !fwdOk && GetTickCount64() - t0 >= 22150 && GetTickCount64() - t0 < 22300) {
@@ -577,6 +676,7 @@ int wmain(int argc, wchar_t** argv) {
         if (aimTest || aimGameTest || holdTest || clearTest || fovTest) {
             const ULONGLONG ms = GetTickCount64() - t0;
             cam[0x80 / 4] = ms >= 16000 && ms < 22000 ? 0.8f : 1.0f;
+            if (arrowTest && ms >= 16500 && ms < 17500) cam[0x80 / 4] = 0.32f;
         }
         MSG msg;
         while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&msg);
@@ -591,7 +691,7 @@ int wmain(int argc, wchar_t** argv) {
             if (aimTest && s >= 19 && s <= 21 && std::fabs(d[0] - 100.0f) < 0.01f && std::fabs(d[1] - 200.10f) < 0.01f &&
                 std::fabs(d[2] - 51.6f) < 0.01f)
                 aimOk = true;
-            if (aimGameTest && !arrowTest && s >= 19 && s <= 21 && std::fabs(cam[0x60 / 4] - 100.59f) < 0.01f &&
+            if (aimGameTest && !arrowTest && !airKillTest && s >= 19 && s <= 21 && std::fabs(cam[0x60 / 4] - 100.59f) < 0.01f &&
                 std::fabs(cam[0x64 / 4] - 199.10f) < 0.01f && std::fabs(cam[0x68 / 4] - 51.77f) < 0.01f &&
                 std::fabs(d[0] - 100.59f) < 0.01f && std::fabs(d[1] - 200.10f) < 0.01f && std::fabs(d[2] - 51.77f) < 0.01f)
                 aimGameOk = true;
@@ -625,7 +725,7 @@ int wmain(int argc, wchar_t** argv) {
             }
             if (pickTest && s >= 12 && s <= 26) {
                 bodySeen = true;
-                if (!(std::fabs(d[0] - 100.55f) < 0.01f && std::fabs(d[1] - 200.10f) < 0.01f && std::fabs(d[2] - 51.70f) < 0.01f))
+                if (!(std::fabs(d[0] - 100.00f) < 0.01f && std::fabs(d[1] - 200.10f) < 0.01f && std::fabs(d[2] - 51.56f) < 0.01f))
                     bodyOk = false;
             }
         }
@@ -633,9 +733,10 @@ int wmain(int argc, wchar_t** argv) {
     }
     g_run = false;
     WaitForSingleObject(ct, 1000);
-    std::printf("head camera %s\n", ok ? "OK" : "FAIL");
+    // (the full-body scenes sit on the body's head spot, not on the 12-bone skeleton's: that check is not theirs)
+    if (!(printTest || rideTest || swimTest || talkTest || pickTest)) std::printf("head camera %s\n", ok ? "OK" : "FAIL");
     if (aimTest) std::printf("aim line %s\n", aimOk ? "OK" : "FAIL");
-    if (aimGameTest && !arrowTest) std::printf("game camera on the head while aiming %s\n", aimGameOk ? "OK" : "FAIL");
+    if (aimGameTest && !arrowTest && !airKillTest) std::printf("game camera on the head while aiming %s\n", aimGameOk ? "OK" : "FAIL");
     if (zoomTest) std::printf("half the zoom %s\n", zoomOk ? "OK" : "FAIL");
     ok = ok && (!zoomTest || zoomOk);
     if (holdTest) std::printf("held a moment, then on the head %s\n", holdEarly && holdOk ? "OK" : "FAIL");
@@ -659,6 +760,12 @@ int wmain(int argc, wchar_t** argv) {
                     arrowMidOk ? "OK" : "FAIL", arrowFarOk ? "OK" : "FAIL",
                     arrowBackOk ? "OK" : "FAIL");
         ok = ok && arrowMidOk && arrowFarOk && arrowBackOk;
+    }
+    if (airKillTest) {
+        std::printf("an air assassination (far camera, the feet falling, no deep zoom): first person kept %s, still kept "
+                    "after the feet stopped %s, then on the head %s\n", airMidOk ? "OK" : "FAIL", airLateOk ? "OK" : "FAIL",
+                    airBackOk ? "OK" : "FAIL");
+        ok = ok && airMidOk && airLateOk && airBackOk;
     }
     if (swimTest) {
         std::printf("swimming: on the head %s, diving up below the feet (ForwardSwim, UpSwim) %s, no UpSwim looking down %s, "
@@ -692,8 +799,14 @@ int wmain(int argc, wchar_t** argv) {
     }
     if (bodyTest) std::printf("%s %s\n", pickTest ? "picked body bone" : "body head spot after the rebuild",
                               bodyOk && bodySeen ? "OK" : "FAIL");
-    if (pickTest) ok = true;  // the camera moves to the picked bone at 8 s: the 4 s "head camera OK" check doesn't apply
-    ok = ok && (!aimTest || aimOk) && (!aimGameTest || arrowTest || aimGameOk) && (!bodyTest || (bodyOk && bodySeen));
+    if (pickTest) {  // the camera moves to the picked bone at 8 s: the 4 s "head camera OK" check doesn't apply
+        wchar_t saved[32];
+        GetPrivateProfileStringW(L"HeadCam", L"BoneId", L"", saved, 32, testIni.c_str());
+        const bool savedOk = !_wcsicmp(saved, L"10000027");
+        std::printf("the pick saved by its bone ID (BoneId=%ls, want 10000027) %s\n", saved, savedOk ? "OK" : "FAIL");
+        ok = savedOk;
+    }
+    ok = ok && (!aimTest || aimOk) && (!aimGameTest || arrowTest || airKillTest || aimGameOk) && (!bodyTest || (bodyOk && bodySeen));
     std::fflush(stdout);
     TerminateProcess(GetCurrentProcess(), ok ? 0 : 1);  // the plugin's threads are still running
     return 0;

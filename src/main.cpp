@@ -3,8 +3,8 @@
 // game's own camera is put on your line of view while aiming), the field of view is your own (FovScale), steps are
 // smoothed and the predator arrow keeps the game's own view.
 //   F3            first-person camera on / off (off at start; StartOn=1 in the ini starts it on)
-//   PageUp/Down   pick the head bone by hand: next / previous bone at head height of the full-body skeleton (saved in
-//                 the ini). Normally not needed: the head bone is found by the bones around it.
+//   PageUp/Down   pick another bone by hand: next / previous bone at head height of the full-body skeleton (saved in
+//                 the ini by the game's bone ID). Normally not needed: the head bone is found by the game's own bone list.
 // Settings live in TrueFirstPersonCamera.ini and are re-read when the file changes (the ACO Mod Menu edits it live).
 // What it finds goes to plugins\TrueFirstPersonCamera.log. Delete TrueFirstPersonCamera.asi (+ .ini/.log and
 // plugins\ModMenu\True First Person Camera.ini) to remove it.
@@ -31,7 +31,7 @@
 #include "overlay.h"
 #include "startup.h"
 
-#define HEADCAM_VERSION "0.1.0"
+#define HEADCAM_VERSION "0.2.0"
 
 namespace {
 
@@ -65,14 +65,28 @@ constexpr float kFovUpTau = 30.0f;          // s: "the usual field of view" rise
 constexpr float kFovDownTau = 30.0f;        // ...and comes back down as slowly (0.4.1: a long 0.785 non-aiming spell
                                             // dragged it down to where real aiming stopped counting); frozen while aiming
 constexpr uintptr_t kGameCamVtable = 0x412ADE8;  // the gameplay camera object (only this one's +0x60 is written)
-// The full-body skeleton (510 bones with a hood; it stays when headwear changes, unlike the 12-bone one):
-// character +0x158 -> [vt exe+0x40A3048] +0x158 -> [obj] +0x158 -> [obj] +0x10: quaternion+position, model space.
+// The full-body skeleton (all of the character's bones merged: body, head, hair, weapon and gear; 520-660 of them):
+// character +0x158 -> [vt exe+0x40A3048] +0x158 -> B +0x158 -> the pose array: per bone 0x20 bytes, its position
+// (x, y, z, w) then its rotation (x, y, z, w), model space. (Up to 0.1.1 this was read from +0x10, rotation first:
+// each "bone" was one bone's rotation with the next one's position. 2026-12-07 research, the game's own code.)
 constexpr uintptr_t kBodyVtable = 0x40A3048;
 constexpr int kBodyMaxBones = 700;
-constexpr float kBodyMinZ = 0.3f, kBodyMaxZ = 3.0f;  // the learnt head spot must be this high above the feet
+constexpr float kBodyMaxZ = 3.0f;  // a head spot this high above the feet is not one
+// The game's own bone list (the game's code, 2026-12-07): the character's skeleton component = slot byte
+// [character +0x1C2] (0xFF = none) of the component list at [character +0x98]; its bone list = [component +0x2B0]
+// (also at [B +0x140]): entries {u32 bone ID, u16 bone number, u16} sorted by ID, at [list +0x38], dword
+// [list +0x40] >> 17 of them. A bone ID is the CRC32 of the bone's name. Gear and weapon changes renumber the bones;
+// the list always has the numbers in use (F8 test: Head 142 through a weapon change and a helmet change).
+constexpr uintptr_t kCompSlot = 0x1C2, kCompList = 0x98, kCompBoneList = 0x2B0, kBodyBoneList = 0x140;
+constexpr uintptr_t kListEntries = 0x38, kListCount = 0x40;
+constexpr int kListCountShift = 17;
+constexpr uint32_t kHeadId = 0x07C159A2;  // CRC32("Head")
+// The camera's spot on the head: this far from the head joint, in the head bone's own frame (+X = up through the
+// head). The spot every release was tuned on: 0.1.x read a head-top bone fixed there (Kassandra, 4 poses, to the mm).
+constexpr float kHeadTopX = 0.139f, kHeadTopY = 0.0f, kHeadTopZ = 0.0f;
 // Swimming and diving (2026-12-05 game test of 0.1.0): swimming, the head lies 0.30 m above the feet, diving lower,
 // and the 0.3 m minimum sent the camera to a stand-in skeleton's highest bone (above the swimmer, or under water). A
-// head bone its neighbours confirm (the fingerprint) may be as low as kBodyLowZ. A head under kSwimZ = in the water:
+// head (found by the game's bone list) may be as low as kBodyLowZ. A head under kSwimZ = in the water:
 // diving narrows the game's field of view as aiming does, and its camera sits 4-5 m away as the predator arrow's
 // does (the view was handed to the game), so neither is looked for until the head has been above kSwimZ for
 // kSwimHold s. (A dodge-roll's head is at 0.85 m; crouching higher.)
@@ -107,11 +121,6 @@ float g_swimUpNow = 0;                   // UpSwim as blended in now (camera thr
 std::atomic<float> g_swimSpeedMax{0.0f};  // s; a head height older than kSwimFresh s is not used
 constexpr float kPickMinZ = 1.3f, kPickMaxZ = 2.0f;  // m above the feet: the body bones PageUp/PageDown step through
 constexpr float kBodyJump = 0.03f;          // m: the head spot moving more than this between frames (stats)
-// Gear changes rebuild the full-body skeleton somewhere new in memory AND renumber its bones (0.5.0 test: after a
-// torso swap bone 146 was a shoulder bone). In a new copy the head bone is found again as the bone where it was a
-// frame earlier, turned the same way:
-constexpr float kRefindPos = 0.02f;         // m (grows by kRefindGrow per frame not found, up to kRefindMax): tight,
-constexpr float kRefindGrow = 0.015f, kRefindMax = 0.25f;  // so a neighbour bone isn't taken (0.6.0: one re-find 6.5 cm off)
 constexpr float kAimSmoothWindow = 0.6f;    // s after aiming starts / stops: the camera's spot is smoothed (AimSmooth)...
 constexpr float kAimSmoothFade = 0.3f;      // ...then the smoothing fades out over this
 constexpr float kAimCamUpZ = 0.3f;          // looking up more than ~17 degrees: the game's aiming camera goes in front
@@ -143,19 +152,21 @@ constexpr double kStepGap = 0.25;
 // never came further than 3 m in any recording.
 constexpr float kHandBackDist = 4.0f, kRetakeDist = 3.0f;
 constexpr double kHandBackMax = 15.0;  // s: a flight never lasts longer (a cut / menu meanwhile must not keep it)
-constexpr float kRefindDot = 0.95f;         // |quaternion dot|: about 36 degrees
-// A head bone's fingerprint: where its 16 nearest bones sit in its own frame. Rigid head parts keep it in any pose and
-// any gear, while the numbering changes. A bone matches when 10 of the 16 are within 1.5 cm of where they should be.
-constexpr int kPrintN = 16, kPrintNeed = 10;
-constexpr float kPrintTol = 0.015f, kPrintMinZ = 0.8f, kPrintMaxDist = 0.3f;
-constexpr ULONGLONG kPrintRetryMs = 10000;
-constexpr double kInPlaceMatchGap = 0.25;
+// Not every far camera with a narrowed view is the predator arrow (0.1.0 user report + game test 2026-12-07: an air
+// assassination narrows the field of view to ~0.79 of 0.88 and swings the camera 6.5 m out: taken for the arrow, the
+// view was the game's third person for ~2 s). The predator arrow's own aim view (the game's "focus" lens, the crosshair
+// a dot) zooms to ~0.32 of the usual (0.8.1 recordings, 3 of 3 shots); a bow ~0.80, the air assassination ~0.79. So the
+// view is handed to the game only after a zoom under kArrowZoom x the usual within kArrowZoomRecent s; any other far
+// camera with a narrowed view (air assassinations, finishers) stays first person until it is back near or the narrow
+// view ends. (A direct "predator aim" flag of the game would be firmer: not found yet.)
+constexpr float kArrowZoom = 0.55f;
+constexpr double kArrowZoomRecent = 3.0;
 // The head bone not moving while at least this many other bones moved (since this copy was last read) = frozen: the
 // game stopped updating it (0.7.5 test: after a dodge-roll the camera stayed at chest height, shaking, until the
 // player looked behind; the bone number was right). Then the camera follows the nearest bone that still moves (within
 // 30 cm), keeping the head bone's last spot relative to it.
 constexpr int kFrozenMinMoved = 30;
-constexpr float kAnchorMax = 0.30f;   // s: a failed check of the head bone searches the copy at most this often
+constexpr float kAnchorMax = 0.30f;
 // Aiming: the aim button (right mouse button / left trigger) down without the game zooming in: let go after this long
 constexpr double kHoldWait = 0.7;
 // Each change (aim button pressed / let go, the zoom starting / ending): the camera's spot holds this long relative to
@@ -163,8 +174,7 @@ constexpr double kHoldWait = 0.7;
 // showed the back of the head). And for kTurnWindow s the drawn view follows the game's own turn smoothly.
 constexpr double kHoldTime = 0.35, kTurnWindow = 0.8, kTurnFade = 0.3;
 constexpr float kEarlyOn = 0.97f, kEarlyOff = 0.985f;  // the zoom has started: 3 % below the usual field of view
-constexpr ULONGLONG kPrintStillMs = 5000;   // standing still this long: the bones around the head bone are remembered
-constexpr ULONGLONG kAutoFindMs = 2000;     // no head bone saved: look for one by the bones around it this often
+constexpr ULONGLONG kListLogMs = 250;       // the worker looks at the bone list this often (log lines on changes)
 constexpr float kConvTau = 0.3f;            // s: the "views meet" turn fades in / out this fast (no jolt on aiming)
 constexpr float kAimTau = 0.35f;            // s: how fast the camera slides onto / off the aim line
 constexpr float kCutJump = 1.5f;            // m: the game camera jumping this far in a frame (feet still) = a cut
@@ -173,14 +183,7 @@ constexpr ULONGLONG kIniPollMs = 500;
 constexpr ULONGLONG kStatsMs = 30000;
 constexpr float kInfoX = 12.0f, kInfoY = 12.0f, kInfoSize = 16.0f;  // info box (pixels at 1080 lines)
 constexpr ImU32 kInfoBack = IM_COL32(0, 0, 0, 160), kInfoText = IM_COL32(235, 225, 200, 255);
-constexpr int kIniVersion = 9;
-// The bones around the head bone as they sit on the game's player characters (taken in the 2026-12-05 tests; found
-// again under other numbers after every gear change and load since): a new player's head bone is found by them.
-const float kDefaultPrint[kPrintN][3] = {
-    {-0.0339f, 0.0053f, -0.0016f}, {-0.0018f, 0.0464f, 0.0000f}, {0.0234f, 0.0456f, -0.0566f}, {0.0234f, 0.0456f, 0.0566f},
-    {-0.0127f, 0.0679f, -0.0382f}, {-0.0125f, 0.0683f, 0.0387f}, {0.0570f, -0.0019f, -0.0567f}, {0.0570f, -0.0019f, 0.0567f},
-    {0.0624f, 0.0349f, -0.0410f}, {0.0624f, 0.0349f, 0.0410f}, {-0.0319f, 0.0619f, -0.0501f}, {-0.0314f, 0.0623f, 0.0501f},
-    {-0.0208f, 0.0840f, -0.0000f}, {-0.0254f, 0.0740f, 0.0375f}, {-0.0253f, 0.0742f, -0.0374f}, {0.0172f, 0.0137f, -0.0847f}};
+constexpr int kIniVersion = 10;
 
 struct Settings {
     int toggleKey = VK_F3, nextKey = VK_PRIOR, prevKey = VK_NEXT;
@@ -188,15 +191,13 @@ struct Settings {
     float forward = 0.10f, forwardSlow = 0.08f, forwardRide = 0.29f, up = 0.0f, side = 0.0f, lead = 0.0f, aim = 20.0f, aimShift = 0.07f;
     int preferBones = 12;
     bool followHead = false, showInfo = false, startOn = false, aimGame = true, useBody = true;
-    int bodyBone = -1, bodyLayout = 0;
-    float bodyOff[3] = {0, 0, 0};
+    uint32_t boneId = 0;  // a bone picked by hand (PageUp / PageDown), by its bone ID; 0 = the head
     float aimBack = 1.0f, aimSmooth = 0.7f, aimZoom = 0.0f, zoomSmooth = 0.0f;
-    bool havePrint = false, aimHold = true, noFade = true, dialogueFirst = false;
+    bool aimHold = true, noFade = true, dialogueFirst = false;
     float fovScale = 1.45f, stepSmooth = 0.10f, arrowSide = 0.0f, arrowUp = 0.0f;
     float aimTurn = 0.0f;
     bool dialogueLook = true;
     int lookKey = VK_RBUTTON;
-    float print[kPrintN][3] = {};
 };
 
 const wchar_t kDefaultIni[] =
@@ -204,7 +205,7 @@ const wchar_t kDefaultIni[] =
     L"; (and this file, TrueFirstPersonCamera.log and ModMenu\\True First Person Camera.ini).\r\n"
     L"; Changes here work at once while the game runs (or use the ACO Mod Menu: End).\r\n"
     L"[HeadCam]\r\n"
-    L"IniVersion=9\r\n"
+    L"IniVersion=10\r\n"
     L"; Key that switches the first-person camera on and off.\r\n"
     L"ToggleKey=F3\r\n"
     L"; 1 = the first-person camera is on from the start.\r\n"
@@ -269,19 +270,16 @@ const wchar_t kDefaultIni[] =
     L"Lead=0\r\n"
     L"; 1 = the camera's spot also tips with the head's nods. Where you look always stays yours. 0 = steadier.\r\n"
     L"FollowHead=0\r\n"
-    L"; 1 = the camera sits on the head bone of the full-body skeleton (found by the bones around it, kept through\r\n"
-    L"; gear changes). 0 = an older way of finding the head (a skeleton search). Leave at 1.\r\n"
+    L"; 1 = the camera sits on the head bone of the full-body skeleton, found by the game's own bone list (through\r\n"
+    L"; gear and weapon changes). 0 = an older way of finding the head (a skeleton search). Leave at 1.\r\n"
     L"UseBodyHead=1\r\n"
     L"; Only used while no head bone is found: the skeleton the search looks for first, by its number of bones.\r\n"
     L"PreferBones=12\r\n"
-    L"; Keys that pick the head bone by hand (next / previous bone at head height); the pick is saved below.\r\n"
+    L"; Keys that pick another bone by hand (next / previous bone at head height); the pick is saved below.\r\n"
     L"NextBoneKey=PageUp\r\n"
     L"PrevBoneKey=PageDown\r\n"
-    L"; The head bone (written by the mod; -1 = none yet: it is looked for by the bones around it). BodyHeadPrint,\r\n"
-    L"; once written, is how it is found again after loads and gear changes. Delete these lines to start afresh.\r\n"
-    L"BodyHeadBone=-1\r\n"
-    L"BodyHeadLayout=0\r\n"
-    L"BodyHeadOffset=0 0 0\r\n"
+    L"; The bone picked by hand, by the game's bone ID (written by the keys above). Empty = the head.\r\n"
+    L"BoneId=\r\n"
     L"; 1 = show the info box at the top left (the camera's state; for finding problems).\r\n"
     L"ShowInfo=0\r\n";
 
@@ -351,16 +349,17 @@ void WriteDefaultIni() {
 }
 
 // An older ini: written fresh with the new comments and settings, keeping the player's values. From 0.1.0 (version
-// 1) not: NextSkeletonKey (Home = ReShade's key), Bone= (broke later skeletons), Forward 0.10. The old file is copied to
-// .bak-<version> first.
+// 1) not: NextSkeletonKey (Home = ReShade's key), Bone= (broke later skeletons), Forward 0.10. From 0.1.1 (version 9)
+// not: BodyHeadBone / BodyHeadLayout / BodyHeadOffset / BodyHeadPrint (the learnt head bone: the game's bone list finds
+// it now, and those numbers were read half a bone off). The old file is copied to .bak-<version> first.
 void MigrateIni(int from) {
     static const wchar_t* const kKeep[] = {L"ToggleKey", L"NextBoneKey", L"PrevBoneKey",
                                            L"Forward", L"ForwardSlow", L"ForwardRide", L"ForwardSwim", L"UpSwim", L"Up", L"Side", L"FollowHead", L"Lead",
                                            L"AimShift", L"AimDistance", L"PreferBones", L"ShowInfo", L"StartOn",
-                                           L"AimGameCamera", L"UseBodyHead", L"BodyHeadBone", L"BodyHeadLayout",
-                                           L"BodyHeadOffset", L"AimBack", L"AimSmooth", L"AimZoom",
-                                           L"ZoomSmooth", L"AimHold", L"NoFade", L"FovScale", L"StepSmooth", L"ArrowSide", L"ArrowUp", L"BodyHeadPrint",
-                                           L"AimTurnSmooth", L"DialogueFirstPerson", L"DialogueMouseLook", L"DialogueLookKey"};
+                                           L"AimGameCamera", L"UseBodyHead", L"AimBack", L"AimSmooth", L"AimZoom",
+                                           L"ZoomSmooth", L"AimHold", L"NoFade", L"FovScale", L"StepSmooth", L"ArrowSide", L"ArrowUp",
+                                           L"AimTurnSmooth", L"DialogueFirstPerson", L"DialogueMouseLook", L"DialogueLookKey",
+                                           L"BoneId"};
     std::vector<std::pair<std::wstring, std::wstring>> vals;
     for (const wchar_t* k : kKeep) {
         if (from < 2 && !wcscmp(k, L"Forward")) continue;
@@ -372,16 +371,18 @@ void MigrateIni(int from) {
     const wchar_t* bak = from < 2 ? L".bak-0.1.0" : from < 3 ? L".bak-0.2.0" : from < 4 ? L".bak-0.3.0" : from < 5 ? L".bak-0.8.0"
                                                                                                          : from < 6 ? L".bak-0.8.3"
                                                                                                                     : from < 7 ? L".bak-0.1.0"
-                                                                                                                    : from < 8 ? L".bak-0.1.0-v7" : L".bak-0.1.0-v8";
+                                                                                                                    : from < 8 ? L".bak-0.1.0-v7"
+                                                                                                                    : from < 9 ? L".bak-0.1.0-v8" : L".bak-0.1.1";
     CopyFileW(g_ini.c_str(), (g_ini + bak).c_str(), FALSE);
     std::vector<wchar_t> test(32768, 0);
     const DWORD testLen = GetPrivateProfileSectionW(L"Test", test.data(), static_cast<DWORD>(test.size()), g_ini.c_str());
     WriteDefaultIni();
     for (const auto& kv : vals) WritePrivateProfileStringW(L"HeadCam", kv.first.c_str(), kv.second.c_str(), g_ini.c_str());
     if (testLen > 0) WritePrivateProfileSectionW(L"Test", test.data(), g_ini.c_str());
-    LOG("settings: updated the ini from version %d (copy kept as TrueFirstPersonCamera.ini%ls); your values kept%s%s%s",
+    LOG("settings: updated the ini from version %d (copy kept as TrueFirstPersonCamera.ini%ls); your values kept%s%s%s%s",
         from, bak, from < 2 ? " except Forward" : "", from < 4 ? "; AimShift back to its default" : "",
-        from < 6 ? "; the info box (ShowInfo) off: a debug option now" : "");
+        from < 6 ? "; the info box (ShowInfo) off: a debug option now" : "",
+        from < 10 ? "; the learnt head bone dropped (BodyHeadBone, BodyHeadPrint...): the game's bone list finds the head now" : "");
 }
 
 FILETIME IniTime() {
@@ -426,27 +427,9 @@ void LoadSettings(bool startup) {
     s.arrowSide = IniFloat(L"ArrowSide", 0.0f, -2.0f, 2.0f);
     s.arrowUp = IniFloat(L"ArrowUp", 0.0f, -2.0f, 2.0f);
     s.aimTurn = IniFloat(L"AimTurnSmooth", 0.0f, 0.0f, 1.0f);  // (not in the default ini: 0.7.3 test, off)
-    {
-        const std::wstring pr = IniStr(L"BodyHeadPrint", L"");
-        const wchar_t* c = pr.c_str();
-        int n = 0;
-        for (; n < kPrintN * 3; ++n) {
-            wchar_t* e = nullptr;
-            const float v = wcstof(c, &e);
-            if (e == c || !std::isfinite(v) || std::fabs(v) > 1.0f) break;
-            (&s.print[0][0])[n] = v;
-            c = e;
-        }
-        s.havePrint = n == kPrintN * 3;
-    }
     s.useBody = _wtoi(IniStr(L"UseBodyHead", L"1").c_str()) != 0;
-    s.bodyBone = std::clamp(_wtoi(IniStr(L"BodyHeadBone", L"-1").c_str()), -1, kBodyMaxBones - 1);
-    s.bodyLayout = _wtoi(IniStr(L"BodyHeadLayout", L"0").c_str()) != 0 ? 1 : 0;
-    {
-        float o[3] = {0, 0, 0};
-        if (swscanf(IniStr(L"BodyHeadOffset", L"0 0 0").c_str(), L"%f %f %f", &o[0], &o[1], &o[2]) == 3)
-            for (int i = 0; i < 3; ++i) s.bodyOff[i] = std::isfinite(o[i]) ? std::clamp(o[i], -1.0f, 1.0f) : 0.0f;
-    }
+    s.boneId = static_cast<uint32_t>(wcstoul(IniStr(L"BoneId", L"").c_str(), nullptr, 16));
+    if (s.boneId == kHeadId) s.boneId = 0;
     s.preferBones = _wtoi(IniStr(L"PreferBones", L"12").c_str());
     s.lead = IniFloat(L"Lead", 0.0f, 0.0f, 5.0f);
     s.aim = IniFloat(L"AimDistance", 20.0f, 0.0f, 500.0f);
@@ -460,8 +443,10 @@ void LoadSettings(bool startup) {
         s.forward, s.forwardSlow, s.forwardRide, s.up, s.side, s.lead, s.aimShift, s.aim, s.preferBones, s.followHead ? "on" : "off",
         s.showInfo ? "on" : "off");
     LOG("settings: swimming / diving along: forward %.3f m, up %+.3f m", s.forwardSwim, s.upSwim);
-    LOG("settings: aim with the game camera at the head %s; body head spot %s, bone %d (layout %d, offset %.3f %.3f %.3f m)",
-        s.aimGame ? "on" : "off", s.useBody ? "on" : "off", s.bodyBone, s.bodyLayout, s.bodyOff[0], s.bodyOff[1], s.bodyOff[2]);
+    char bone[48];
+    std::snprintf(bone, sizeof bone, s.boneId ? "bone ID %08X (picked by hand)" : "the head", s.boneId);
+    LOG("settings: aim with the game camera at the head %s; body head spot %s, on %s", s.aimGame ? "on" : "off",
+        s.useBody ? "on" : "off", bone);
     LOG("settings: field of view %.0f %%, steps smoothed over %.2f s, never fade the player %s, dialogues %s, looking "
         "around in them %s (hold %s)", s.fovScale * 100, s.stepSmooth, s.noFade ? "on" : "off",
         s.dialogueFirst ? "in first person" : "with the game's own camera", s.dialogueLook ? "on" : "off",
@@ -515,7 +500,6 @@ unsigned g_trackSeen = ~0u;
 struct KnownCopy {
     uintptr_t arr = 0;
     int bone = -1;
-    double lastMatchT = -100.0;  // the last full search of this copy after a failed check
 };
 KnownCopy g_known[2];
 // The table of each known copy as read last time (camera thread, under g_trackBusy): to see which bones moved.
@@ -547,16 +531,7 @@ std::atomic<unsigned> g_frozenFrames{0}, g_frozenEvents{0}, g_frozenNoAnchor{0};
 std::atomic<int> g_frozenBone{-1}, g_frozenAnchor{-1}, g_frozenMoved{0};
 std::atomic<float> g_frozenDist{0}, g_frozenZ{0};                    // the two copies of the skeleton seen lately, with the head bone's index in each
 int g_knownNext = 0;
-bool g_haveLastPose = false;
-V3 g_lastPos{};
-float g_lastRot[4] = {};
-int g_missFrames = 0;
-std::atomic<unsigned> g_refound{0}, g_refoundLoad{0};
-std::atomic<int> g_refFrom{-1}, g_refTo{-1};
-std::atomic<float> g_refDist{0};
-float g_print[kPrintN][3];               // the head bone's fingerprint (under g_trackBusy)
-bool g_havePrint = false;                // (under g_trackBusy)
-std::atomic<bool> g_printOn{false};      // g_havePrint, for the threads that don't take g_trackBusy
+int g_tabN = kBodyMaxBones;               // bones in the table read last (the bone list's count; under g_trackBusy)
 // Swimming: the head spot's height above the feet as last read (and when), and the state worked out from it
 std::atomic<float> g_headZ{1.7f};
 std::atomic<double> g_headZT{0.0};
@@ -589,8 +564,6 @@ std::atomic<float> g_lookYawNow{0}, g_lookPitchNow{0};  // degrees the mouse tur
 std::atomic<float> g_swimLow{9.0f}, g_swimHigh{-9.0f}, g_swimStartZ{0.0f};
 double g_swimT = 0;                      // the last time the head was under kSwimZ (camera thread, under g_camBusy)
 double QpcNow();
-std::atomic<unsigned> g_printFound{0};
-std::atomic<int> g_printFrom{-1}, g_printTo{-1}, g_printScore{0};
 std::atomic<bool> g_aimHold{true}, g_aimEarly{false}, g_noFade{true};
 std::atomic<unsigned> g_fadeSeen{0}, g_fadeZero{0}, g_fadeFrames{0}, g_staleFrames{0}, g_staleEvents{0};
 std::atomic<float> g_fadeMin{1.0f};
@@ -612,13 +585,18 @@ std::atomic<float> g_aimMovedR{0.0f}, g_aimMovedU{0.0f}, g_arrowSide{0.0f}, g_ar
 std::atomic<double> g_aimMovedT{0.0};
 std::atomic<float> g_arrowR{0.0f}, g_arrowU{0.0f};  // the aiming camera's move when the camera was handed back (log)
 std::atomic<double> g_handBackT{0.0};                 // when it was handed back (never longer than kHandBackMax)
+// Telling the predator arrow from other far cameras (kArrowZoom): the last deep zoom, and a far narrow-view camera that
+// was not the arrow (kept in first person until it comes back); for the log: its distance, lens, the deep zoom's age
+std::atomic<double> g_arrowZoomT{-100.0};
+std::atomic<float> g_notArrowDist{0.0f}, g_notArrowFov{0.0f};
+std::atomic<bool> g_notArrow{false};
+std::atomic<unsigned> g_notArrows{0};
+std::atomic<double> g_handZoomAgo{0.0};
 std::atomic<unsigned> g_arrowShifted{0};
 std::atomic<float> g_aimTurn{0.0f};
-std::atomic<unsigned> g_inPlaceChecksFailed{0}, g_inPlaceFound{0};
-std::atomic<int> g_inPlaceFrom{-1}, g_inPlaceTo{-1}, g_inPlaceScore{0};
 std::atomic<unsigned> g_turnSmoothed{0};
-std::atomic<int> g_bodyBone{-1}, g_bodyLayout{0};   // the learnt head spot on the full-body skeleton (-1 = none)
-std::atomic<float> g_bodyOffX{0}, g_bodyOffY{0}, g_bodyOffZ{0};
+std::atomic<int> g_bodyBone{-1};         // the bone number in use on the full-body skeleton (-1 = none; for the log)
+std::atomic<uint32_t> g_boneId{0};       // the bone picked by hand (its bone ID), 0 = the head
 std::atomic<unsigned> g_bodyFrames{0}, g_bodyMiss{0}, g_gameCamWrites{0};
 std::atomic<bool> g_gameCamMismatch{false}, g_wroteGameCam{false};
 bool g_standIn = false;                  // running in the stand-in test host (no vtable checks)
@@ -738,139 +716,149 @@ V3 Rot(const float* q, int layout, V3 v, bool inverse) {
     return v + t * w + hc::Cross(u, t);
 }
 
-// The full-body skeleton's first transform (0 = not reachable now). Followed every frame: armour changes rebuild the
-// objects at the end of the path.
+// The full-body skeleton's pose array (0 = not reachable now). Followed every frame: gear changes rebuild the objects
+// at the end of the path.
 uintptr_t BodyArray(uintptr_t ch) {
     const uintptr_t a = hc::ReadPtr(ch + 0x158);
     if (!a || (!g_standIn && hc::ReadPtr(a) != hc::ExeBase() + kBodyVtable)) return 0;
     const uintptr_t b = hc::ReadPtr(a + 0x158);
     if (!b) return 0;
-    const uintptr_t c = hc::ReadPtr(b + 0x158);
-    return c ? c + 0x10 : 0;
+    return hc::ReadPtr(b + 0x158);
 }
-// One body transform: quaternion (+0x00) and model-space position (+0x10), checked.
+// One bone: position (+0x00) and rotation (+0x10), model space, checked.
 bool BodyEntry(uintptr_t arr, int i, float* q, V3& pos) {
-    float e[7];
+    float e[8];
     if (!hc::Read(arr + static_cast<uintptr_t>(i) * 0x20, e, sizeof e)) return false;
-    const float l = e[0] * e[0] + e[1] * e[1] + e[2] * e[2] + e[3] * e[3];
+    const float l = e[4] * e[4] + e[5] * e[5] + e[6] * e[6] + e[7] * e[7];
     if (!(l > 0.96f && l < 1.04f)) return false;
-    pos = {e[4], e[5], e[6]};
+    pos = {e[0], e[1], e[2]};
     if (!(hc::Len(pos) < 3.0f)) return false;
-    for (int k = 0; k < 4; ++k) q[k] = e[k];
-    return true;
-}
-bool BodyEntryAt(const float* e, float* q, V3& pos) {
-    const float l = e[0] * e[0] + e[1] * e[1] + e[2] * e[2] + e[3] * e[3];
-    if (!(l > 0.96f && l < 1.04f)) return false;
-    pos = {e[4], e[5], e[6]};
-    if (!(hc::Len(pos) < 3.0f)) return false;
-    for (int k = 0; k < 4; ++k) q[k] = e[k];
+    for (int k = 0; k < 4; ++k) q[k] = e[4 + k];
     return true;
 }
 
-// The learnt head spot, model space (relative to the character). False = not learnt, switched off or not readable.
-bool BodyHeadModel(uintptr_t ch, V3& out) {
-    const int bone = g_bodyBone.load(std::memory_order_acquire);
-    if (bone < 0 || !g_useBody.load(std::memory_order_relaxed)) return false;
+// ---- The game's own bone list (kCompBoneList): bone ID -> bone number ----
+struct BoneList {
+    uintptr_t entries = 0;
+    int count = 0;
+    int way = 0;  // 1 = through the character's skeleton component (the game's way), 2 = through B +0x140
+};
+const char* WayName(int way) {
+    return way == 1 ? "the character's skeleton component" : way == 2 ? "the body skeleton's object" : "none";
+}
+bool ListAt(uintptr_t list, int way, BoneList& out) {
+    if (!list) return false;
+    const uintptr_t e = hc::ReadPtr(list + kListEntries);
+    uint32_t packed = 0;
+    if (!e || !hc::Read(list + kListCount, &packed, 4)) return false;
+    const int n = static_cast<int>(packed >> kListCountShift);
+    if (n < 2 || n > kBodyMaxBones) return false;
+    out = {e, n, way};
+    return true;
+}
+// The bone number of a bone ID, as the game finds it (binary search; the list is sorted by ID). -1 = not in it.
+int ListIndex(const BoneList& l, uint32_t id) {
+    int lo = 0, hi = l.count;
+    while (lo < hi) {
+        const int mid = (lo + hi) / 2;
+        uint32_t v = 0;
+        if (!hc::Read(l.entries + static_cast<uintptr_t>(mid) * 8, &v, 4)) return -1;
+        if (v < id) lo = mid + 1;
+        else hi = mid;
+    }
+    if (lo >= l.count) return -1;
+    uint32_t v = 0;
+    uint16_t ix = 0;
+    if (!hc::Read(l.entries + static_cast<uintptr_t>(lo) * 8, &v, 4) || !hc::Read(l.entries + static_cast<uintptr_t>(lo) * 8 + 4, &ix, 2))
+        return -1;
+    return v == id && ix < l.count ? ix : -1;
+}
+// The bone ID of bone number i (a pick is saved by it). 0 = not found.
+uint32_t ListId(const BoneList& l, int index) {
+    std::vector<uint32_t> e(static_cast<size_t>(l.count) * 2);
+    if (!hc::Read(l.entries, e.data(), e.size() * 4)) return 0;
+    for (int k = 0; k < l.count; ++k)
+        if (static_cast<int>(e[k * 2 + 1] & 0xFFFF) == index) return e[k * 2];
+    return 0;
+}
+// The character's bone list one way: 1 = the game's (its skeleton component), 2 = through the body skeleton B.
+bool ListByWay(uintptr_t ch, int way, BoneList& l) {
+    if (way == 1) {
+        uint8_t slot = 0xFF;
+        if (!hc::Read(ch + kCompSlot, &slot, 1) || slot == 0xFF) return false;
+        const uintptr_t comps = hc::ReadPtr(ch + kCompList);
+        const uintptr_t comp = comps ? hc::ReadPtr(comps + slot * 8ull) : 0;
+        return comp && ListAt(hc::ReadPtr(comp + kCompBoneList), 1, l);
+    }
+    const uintptr_t a = hc::ReadPtr(ch + 0x158);
+    const uintptr_t b = a ? hc::ReadPtr(a + 0x158) : 0;
+    return b && ListAt(hc::ReadPtr(b + kBodyBoneList), 2, l);
+}
+// Bone `id`'s number for this character: through B first (the list that goes with the pose array read here, as seen
+// in the F8 dumps), then the game's own way. -1 = no list has it.
+int BoneNumber(uintptr_t ch, uint32_t id, BoneList* used = nullptr) {
+    for (const int way : {2, 1}) {
+        BoneList l;
+        if (!ListByWay(ch, way, l)) continue;
+        if (const int i = ListIndex(l, id); i >= 0) {
+            if (used) *used = l;
+            return i;
+        }
+    }
+    return -1;
+}
+// The bone the camera sits on: the one picked by hand (if this skeleton has it), else the head. -1 = not found.
+int WantedBone(uintptr_t ch, bool* isHead, BoneList* used = nullptr) {
+    if (const uint32_t id = g_boneId.load(std::memory_order_relaxed)) {
+        if (const int i = BoneNumber(ch, id, used); i >= 0) {
+            *isHead = false;
+            return i;
+        }
+    }
+    *isHead = true;
+    return BoneNumber(ch, kHeadId, used);
+}
+// The camera's spot from a bone: the head's spot (kHeadTop) or the picked bone itself.
+V3 SpotFrom(const float* q, V3 pos, bool isHead) {
+    return isHead ? pos + Rot(q, 0, V3{kHeadTopX, kHeadTopY, kHeadTopZ}, false) : pos;
+}
+bool SpotOk(V3 out) { return out.z > kBodyLowZ && out.z < kBodyMaxZ && hc::Len(out) < kMaxBoneDist; }
+
+// The head spot, model space (relative to the character), read plainly. False = switched off or not found.
+bool BodyHeadModel(uintptr_t ch, V3& out, int* boneOut = nullptr) {
+    if (!g_useBody.load(std::memory_order_relaxed)) return false;
     const uintptr_t arr = BodyArray(ch);
+    if (!arr) return false;
+    bool isHead = true;
+    const int bone = WantedBone(ch, &isHead);
     float q[4];
     V3 pos;
-    if (!arr || !BodyEntry(arr, bone, q, pos)) return false;
-    const V3 off{g_bodyOffX.load(std::memory_order_relaxed), g_bodyOffY.load(std::memory_order_relaxed),
-                 g_bodyOffZ.load(std::memory_order_relaxed)};
-    out = pos + Rot(q, g_bodyLayout.load(std::memory_order_relaxed), off, false);
-    const float minZ = g_printOn.load(std::memory_order_relaxed) ? kBodyLowZ : kBodyMinZ;  // (swimming, diving)
-    return out.z > minZ && out.z < kBodyMaxZ && hc::Len(out) < kMaxBoneDist;
+    if (boneOut) *boneOut = bone;
+    if (bone < 0 || !BodyEntry(arr, bone, q, pos)) return false;
+    out = SpotFrom(q, pos, isHead);
+    return SpotOk(out);
 }
 
 float QDot(const float* a, const float* b) { return std::fabs(a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3]); }
 
-// The best match in a copy of the skeleton for a pose (position within tolPos, rotation within tolDot), or -1.
-int FindBone(uintptr_t arr, V3 pos, const float* rot, float tolPos, float tolDot, float* distOut) {
-    int best = -1;
-    float bestScore = 1e9f;
-    for (int i = 0; i < kBodyMaxBones; ++i) {
-        float q[4];
-        V3 p;
-        if (!BodyEntry(arr, i, q, p)) continue;
-        const float d = hc::Len(p - pos), dot = QDot(q, rot);
-        if (d > tolPos || dot < tolDot) continue;
-        const float score = d + (1.0f - dot) * 0.5f;
-        if (score < bestScore) bestScore = score, best = i, *distOut = d;
-    }
-    return best;
-}
-
-// The fingerprint: the head bone's 16 nearest bones, in its own frame (0.7.1 test: matching the pose saved standing
-// picked a bone 14 cm off after a load, the player not standing). One table, used under g_trackBusy only.
+// The whole skeleton as read this frame (to see which bones moved; the aiming camera keeps clear of them). One table,
+// used under g_trackBusy only.
 struct BoneTab {
     V3 p[kBodyMaxBones];
     float q[kBodyMaxBones][4];
     bool ok[kBodyMaxBones];
 };
 BoneTab g_tab;
-void ReadBones(uintptr_t arr) {
-    for (int i = 0; i < kBodyMaxBones; ++i) g_tab.ok[i] = BodyEntry(arr, i, g_tab.q[i], g_tab.p[i]);
-}
-bool MakePrint(uintptr_t arr, int bone, int layout, float out[kPrintN][3]) {
-    if (bone < 0 || bone >= kBodyMaxBones) return false;
-    ReadBones(arr);
-    if (!g_tab.ok[bone]) return false;
-    std::vector<std::pair<float, int>> d;
-    for (int i = 0; i < kBodyMaxBones; ++i)
-        if (i != bone && g_tab.ok[i])
-            if (const float l = hc::Len(g_tab.p[i] - g_tab.p[bone]); l > 0.002f) d.emplace_back(l, i);
-    if (d.size() < static_cast<size_t>(kPrintN)) return false;
-    std::partial_sort(d.begin(), d.begin() + kPrintN, d.end());
-    if (d[kPrintN - 1].first > kPrintMaxDist) return false;
-    for (int k = 0; k < kPrintN; ++k) {
-        const V3 o = Rot(g_tab.q[bone], layout, g_tab.p[d[k].second] - g_tab.p[bone], true);
-        out[k][0] = o.x, out[k][1] = o.y, out[k][2] = o.z;
-    }
-    return true;
-}
-// How many of the fingerprint's neighbours sit where they should around bone c (on the table read last). Stops early
-// once `need` can't be reached any more.
-int PrintScoreAt(int c, const float pr[kPrintN][3], int layout, int need) {
-    if (c < 0 || c >= kBodyMaxBones || !g_tab.ok[c]) return 0;
-    const float tol2 = kPrintTol * kPrintTol;
-    int hit = 0, miss = 0;
-    for (int k = 0; k < kPrintN; ++k) {
-        const V3 w = g_tab.p[c] + Rot(g_tab.q[c], layout, V3{pr[k][0], pr[k][1], pr[k][2]}, false);
-        bool f = false;
-        for (int j = 0; j < kBodyMaxBones && !f; ++j) {
-            if (j == c || !g_tab.ok[j]) continue;
-            const V3 dv = g_tab.p[j] - w;
-            f = hc::Dot(dv, dv) < tol2;
-        }
-        f ? ++hit : ++miss;
-        if (kPrintN - miss < need) break;
-    }
-    return hit;
-}
-// The bone whose neighbours sit as in the fingerprint (ties: prefer), or -1, on the table read last. *score = the best.
-int MatchPrintTab(const float pr[kPrintN][3], int layout, int prefer, int* score) {
-    int best = -1, bestScore = -1;
-    for (int c = 0; c < kBodyMaxBones; ++c) {
-        if (!g_tab.ok[c] || g_tab.p[c].z < kPrintMinZ) continue;
-        const int hit = PrintScoreAt(c, pr, layout, std::max(bestScore, kPrintNeed));
-        if (hit > bestScore || (hit == bestScore && c == prefer)) best = c, bestScore = hit;
-    }
-    *score = std::max(bestScore, 0);
-    return bestScore >= kPrintNeed ? best : -1;
-}
-int MatchPrint(uintptr_t arr, const float pr[kPrintN][3], int layout, int prefer, int* score) {
-    ReadBones(arr);
-    return MatchPrintTab(pr, layout, prefer, score);
+void ReadBones(uintptr_t arr, int n) {
+    g_tabN = std::clamp(n, 0, kBodyMaxBones);
+    for (int i = 0; i < kBodyMaxBones; ++i) g_tab.ok[i] = i < g_tabN && BodyEntry(arr, i, g_tab.q[i], g_tab.p[i]);
 }
 
-// The head spot from the full-body skeleton, following the head bone when the game rebuilds the skeleton (camera
-// thread). Each copy of the skeleton (there are two at a time, swapped every frame or two) gets its own index: a copy
-// seen before keeps it; a new copy (gear change, a loaded save) is searched for the bone where the head was a frame
-// earlier (or, after a load, where it was when last saved standing).
+// The head spot from the full-body skeleton (camera thread). The bone comes from the game's bone list every frame, so
+// gear and weapon changes (which renumber the bones) and loads need nothing more. Each copy of the skeleton (there are
+// two at a time, swapped every frame or two) keeps its last table, to see whether the game still updates it.
 bool BodyHeadTrack(uintptr_t ch, V3& out, TrackInfo* info = nullptr) {
-    const int saved = g_bodyBone.load(std::memory_order_acquire);
-    if (saved < 0 || !g_useBody.load(std::memory_order_relaxed)) return false;
+    if (!g_useBody.load(std::memory_order_relaxed)) return false;
     const uintptr_t arr = BodyArray(ch);
     if (!arr) return false;
     if (g_trackBusy.test_and_set(std::memory_order_acquire)) {  // another camera: plain
@@ -878,84 +866,39 @@ bool BodyHeadTrack(uintptr_t ch, V3& out, TrackInfo* info = nullptr) {
         return BodyHeadModel(ch, out);
     }
     const unsigned serial = g_trackSerial.load(std::memory_order_acquire);
-    if (serial != g_trackSeen) {  // picked by hand / changed in the ini / a new character: trust the index once
+    if (serial != g_trackSeen) {  // another bone picked / a new character: start afresh
         g_trackSeen = serial;
         g_known[0] = g_known[1] = KnownCopy{};
         g_prevTab[0].have = g_prevTab[1].have = false;
         g_prevTab[0].staleRun = g_prevTab[1].staleRun = 0;
         g_haveLive = false;
-        g_haveLastPose = false, g_missFrames = 0;
     }
-    int bone = -1;
-    for (const KnownCopy& k : g_known)
-        if (k.arr == arr) bone = k.bone;
-    if (bone < 0) {  // a copy not seen yet
-        float dist = 0;
-        int found = -1;
-        if (g_haveLastPose) {
-            const float tol = std::min(kRefindMax, kRefindPos + kRefindGrow * g_missFrames);
-            found = FindBone(arr, g_lastPos, g_lastRot, tol, kRefindDot, &dist);
-            if (found >= 0 && found != saved) {
-                g_refFrom.store(saved), g_refTo.store(found), g_refDist.store(dist);
-                g_refound.fetch_add(1, std::memory_order_relaxed);
-            }
-        } else if (g_havePrint) {  // after a load (or the first time): the bone with its neighbours as remembered
-            int score = 0;
-            found = MatchPrint(arr, g_print, g_bodyLayout.load(std::memory_order_relaxed), saved, &score);
-            g_printFrom.store(saved), g_printTo.store(found), g_printScore.store(score);
-            g_printFound.fetch_add(1, std::memory_order_relaxed);
-            if (found < 0) found = saved;  // not recognised: the number as saved
-        } else {
-            found = saved;  // no fingerprint yet: the saved number as it is
-        }
-        if (found < 0) {
-            ++g_missFrames;
-            g_trackBusy.clear(std::memory_order_release);
-            return false;  // the camera holds its spot meanwhile
-        }
-        g_known[g_knownNext] = {arr, found};
-        g_prevTab[g_knownNext].have = false, g_prevTab[g_knownNext].staleRun = 0;
-        g_knownNext ^= 1;
-        bone = found;
-        if (found != saved) g_bodyBone.store(found, std::memory_order_release);
+    bool isHead = true;
+    BoneList list;
+    const int bone = WantedBone(ch, &isHead, &list);
+    if (bone < 0) {
+        g_trackBusy.clear(std::memory_order_release);
+        return false;  // no bone list (yet): the camera holds its spot meanwhile
     }
-    // Every frame: is this still the head bone? The game can rebuild a copy in place - same address, bones renumbered
-    // (0.7.4 test: a dodge-roll left the camera on a bone at chest height, shaking, until the player looked behind).
-    // Its neighbours tell (the fingerprint); if they don't fit, search this copy for them (at most every 0.25 s).
-    const int layout = g_bodyLayout.load(std::memory_order_relaxed);
-    ReadBones(arr);
-    int printScore = -1, movedCount = -1;
-    if (g_havePrint) {
-        printScore = PrintScoreAt(bone, g_print, layout, kPrintN);
-        if (printScore < kPrintNeed) {
-            g_inPlaceChecksFailed.fetch_add(1, std::memory_order_relaxed);
-            KnownCopy* me = nullptr;
-            for (KnownCopy& k : g_known)
-                if (k.arr == arr) me = &k;
-            LARGE_INTEGER qc, qf;
-            QueryPerformanceCounter(&qc);
-            QueryPerformanceFrequency(&qf);
-            const double tn = static_cast<double>(qc.QuadPart) / qf.QuadPart;
-            if (me && tn - me->lastMatchT > kInPlaceMatchGap) {
-                me->lastMatchT = tn;
-                int score = 0;
-                const int found = MatchPrintTab(g_print, layout, bone, &score);
-                if (found >= 0 && found != bone) {  // found elsewhere: follow it (otherwise keep the number: cloth moving?)
-                    g_inPlaceFrom.store(bone), g_inPlaceTo.store(found), g_inPlaceScore.store(score);
-                    g_inPlaceFound.fetch_add(1, std::memory_order_relaxed);
-                    me->bone = bone = found;
-                    if (found != saved) g_bodyBone.store(found, std::memory_order_release);
-                }
-            }
-        }
-    }
-    // Frozen? (the head bone still while the body moves): follow the nearest bone that still moves.
-    bool anchored = false;
-    V3 anchorPos{};
+    g_bodyBone.store(bone, std::memory_order_relaxed);
     int slot = -1;
     for (int i = 0; i < 2; ++i)
         if (g_known[i].arr == arr) slot = i;
-    if (slot >= 0 && bone >= 0 && bone < kBodyMaxBones) {
+    if (slot < 0) {  // a copy not seen yet
+        slot = g_knownNext;
+        g_known[slot] = {arr, bone};
+        g_prevTab[slot].have = false, g_prevTab[slot].staleRun = 0;
+        g_knownNext ^= 1;
+    } else if (g_known[slot].bone != bone) {  // renumbered in place: its last table is another numbering
+        g_known[slot].bone = bone;
+        g_prevTab[slot].have = false, g_prevTab[slot].staleRun = 0;
+    }
+    ReadBones(arr, list.count);
+    int movedCount = -1;
+    // Frozen? (the bone still while the body moves): follow the nearest bone that still moves.
+    bool anchored = false;
+    V3 anchorPos{};
+    {
         PrevTab& pv = g_prevTab[slot];
         if (pv.have && g_tab.ok[bone] && pv.ok[bone]) {
             auto movedAt = [&](int i) {
@@ -966,10 +909,7 @@ bool BodyHeadTrack(uintptr_t ch, V3& out, TrackInfo* info = nullptr) {
                 if (i != bone && g_tab.ok[i] && pv.ok[i] && movedAt(i)) ++moved;
             movedCount = moved;
             {  // the whole copy unchanged since its last read (not a second read in the same frame): not updated
-                LARGE_INTEGER qc, qf;
-                QueryPerformanceCounter(&qc);
-                QueryPerformanceFrequency(&qf);
-                const double tq = static_cast<double>(qc.QuadPart) / qf.QuadPart;
+                const double tq = QpcNow();
                 if (moved == 0 && !movedAt(bone)) {
                     if (tq - pv.lastT > 0.004 && ++pv.staleRun == kStaleReads) g_staleEvents.fetch_add(1, std::memory_order_relaxed);
                 } else {
@@ -990,7 +930,7 @@ bool BodyHeadTrack(uintptr_t ch, V3& out, TrackInfo* info = nullptr) {
                         if (d < bestD) bestD = d, best = i;
                     }
                     pv.anchor = best, pv.anchorFor = bone;
-                    if (best >= 0) pv.anchorOff = Rot(pv.q[best], layout, pv.p[bone] - pv.p[best], true);
+                    if (best >= 0) pv.anchorOff = Rot(pv.q[best], 0, pv.p[bone] - pv.p[best], true);
                     if (pv.frozenRun == 1) {
                         g_frozenBone.store(bone), g_frozenAnchor.store(best), g_frozenMoved.store(moved);
                         g_frozenDist.store(best >= 0 ? bestD : 0.0f), g_frozenZ.store(pv.p[bone].z);
@@ -1002,7 +942,7 @@ bool BodyHeadTrack(uintptr_t ch, V3& out, TrackInfo* info = nullptr) {
             // (nothing moved: read twice in one frame - no news; a freeze carries on as it was)
             if (pv.frozenRun > 0 && pv.anchor >= 0 && g_tab.ok[pv.anchor]) {
                 anchored = true;
-                anchorPos = g_tab.p[pv.anchor] + Rot(g_tab.q[pv.anchor], layout, pv.anchorOff, false);
+                anchorPos = g_tab.p[pv.anchor] + Rot(g_tab.q[pv.anchor], 0, pv.anchorOff, false);
             }
         }
         std::memcpy(pv.p, g_tab.p, sizeof pv.p);
@@ -1015,19 +955,13 @@ bool BodyHeadTrack(uintptr_t ch, V3& out, TrackInfo* info = nullptr) {
     bool ok = BodyEntry(arr, bone, q, pos);
     if (ok && anchored) pos = anchorPos;
     if (ok) {
-        g_lastPos = pos, g_haveLastPose = true, g_missFrames = 0;
-        for (int k = 0; k < 4; ++k) g_lastRot[k] = q[k];
-        const V3 off{g_bodyOffX.load(std::memory_order_relaxed), g_bodyOffY.load(std::memory_order_relaxed),
-                     g_bodyOffZ.load(std::memory_order_relaxed)};
-        out = pos + Rot(q, g_bodyLayout.load(std::memory_order_relaxed), off, false);
-        // checked by its neighbours this frame: lower allowed (swimming, diving)
-        const float minZ = printScore >= kPrintNeed ? kBodyLowZ : kBodyMinZ;
-        ok = out.z > minZ && out.z < kBodyMaxZ && hc::Len(out) < kMaxBoneDist;
+        out = SpotFrom(q, pos, isHead);
+        ok = SpotOk(out);  // (low allowed: swimming, diving)
         if (ok) g_headZ.store(out.z, std::memory_order_relaxed), g_headZT.store(QpcNow(), std::memory_order_relaxed);
     }
     bool stale = false;
     if (ok) {
-        if (slot >= 0 && g_prevTab[slot].staleRun >= kStaleReads && g_haveLive) {
+        if (g_prevTab[slot].staleRun >= kStaleReads && g_haveLive) {
             out = g_liveOut, stale = true;  // this copy is no longer updated: the last spot from one that was
             g_staleFrames.fetch_add(1, std::memory_order_relaxed);
         } else {
@@ -1040,14 +974,14 @@ bool BodyHeadTrack(uintptr_t ch, V3& out, TrackInfo* info = nullptr) {
             for (int k = 0; k < 4; ++k) info->q[k] = q[k];
             info->haveQ = true;
         }
-        info->got = true, info->anchored = anchored, info->arr = arr, info->bone = bone, info->score = printScore;
+        info->got = true, info->anchored = anchored, info->arr = arr, info->bone = bone;
         info->moved = movedCount, info->hz = ok ? out.z : 0.0f;
         for (int i = 0; i < kBodyMaxBones; ++i)
             if (g_tab.ok[i]) {
                 ++info->nOk;
                 if (info->top < 0 || g_tab.p[i].z > info->topZ) info->top = i, info->topZ = g_tab.p[i].z;
             }
-        for (const KnownCopy& k : g_known)  // the other copy's head, read now
+        for (const KnownCopy& k : g_known)  // the other copy's bone, read now
             if (k.arr && k.arr != arr && k.bone >= 0) {
                 float oq[4];
                 V3 op;
@@ -1297,6 +1231,7 @@ void OnCamera(uintptr_t cam, float* pos, float* quat, float* fovOut) {
                 g_talking.store(talking, std::memory_order_relaxed);
             }
             const bool aiming = !swimming && !talking && fov < base * (1.0f - kAimFovDrop);
+            if (aiming && fov < base * kArrowZoom) g_arrowZoomT.store(QpcNow(), std::memory_order_relaxed);
             if (!aiming && !swimming && !talking && dt > 0)
                 base += (fov - base) * std::min(1.0f, dt / (fov > base ? kFovUpTau : kFovDownTau));
             g_fovBase.store(base, std::memory_order_relaxed);
@@ -1350,10 +1285,27 @@ void OnCamera(uintptr_t cam, float* pos, float* quat, float* fovOut) {
         const bool aimingAny =
             !swim && (g_aiming.load(std::memory_order_relaxed) || g_aimEarly.load(std::memory_order_relaxed));
         bool handed = g_handedBack.load(std::memory_order_relaxed);
-        if (!handed && aimingAny && d > kHandBackDist) {
+        // A far narrow-view camera that was not the arrow stays ours until it is back near or the narrow view ends
+        bool notArrow = g_notArrow.load(std::memory_order_relaxed);
+        if (notArrow && (!aimingAny || d < kRetakeDist)) notArrow = false;
+        if (!handed && !notArrow && aimingAny && d > kHandBackDist) {
+            if (QpcNow() - g_arrowZoomT.load(std::memory_order_relaxed) >= kArrowZoomRecent) {
+                notArrow = true;  // no predator aim view before it (an air assassination, a finisher): first person
+                g_notArrows.fetch_add(1, std::memory_order_relaxed);
+                g_notArrowDist.store(d, std::memory_order_relaxed);
+                const float base = g_fovBase.load(std::memory_order_relaxed);
+                g_notArrowFov.store(base > 0 ? g_fov.load(std::memory_order_relaxed) / base : 0.0f,
+                                    std::memory_order_relaxed);
+            }
+        }
+        if (notArrow && d > g_notArrowDist.load(std::memory_order_relaxed))
+            g_notArrowDist.store(d, std::memory_order_relaxed);
+        g_notArrow.store(notArrow, std::memory_order_relaxed);
+        if (!handed && !notArrow && aimingAny && d > kHandBackDist) {
             handed = true;
             g_handBacks.fetch_add(1, std::memory_order_relaxed);
             g_handBackT.store(QpcNow(), std::memory_order_relaxed);
+            g_handZoomAgo.store(QpcNow() - g_arrowZoomT.load(std::memory_order_relaxed), std::memory_order_relaxed);
             g_arrowR.store(g_aimMovedR.load(std::memory_order_relaxed), std::memory_order_relaxed);
             g_arrowU.store(g_aimMovedU.load(std::memory_order_relaxed), std::memory_order_relaxed);
         } else if (handed && (swim || d < kRetakeDist || (!aimingAny && d < kHandBackDist) ||
@@ -1385,7 +1337,7 @@ void OnCamera(uintptr_t cam, float* pos, float* quat, float* fovOut) {
 
     V3 out, t;
     bool fromBone = false;
-    // The learnt head spot on the full-body skeleton first (it survives headwear changes), else the skeleton in use.
+    // The head on the full-body skeleton first (found by the game's bone list), else the skeleton in use.
     V3 hm;
     TrackInfo ti;
     const bool fromBody = BodyHeadTrack(ch, hm, &ti);
@@ -1403,7 +1355,7 @@ void OnCamera(uintptr_t cam, float* pos, float* quat, float* fovOut) {
             g_lastBodyHm = hm, g_haveLastBodyHm = true;
             g_statBusy.clear(std::memory_order_release);
         }
-    } else if (g_bodyBone.load(std::memory_order_relaxed) >= 0 && g_useBody.load(std::memory_order_relaxed)) {
+    } else if (g_useBody.load(std::memory_order_relaxed)) {
         g_bodyMiss.fetch_add(1, std::memory_order_relaxed);
     }
     if (!fromBody && entry) {
@@ -1441,7 +1393,7 @@ void OnCamera(uintptr_t cam, float* pos, float* quat, float* fovOut) {
     float talkW = 0.0f, playQ[4] = {0, 0, 0, 1};
     bool havePlayQ = false;
     {
-        const int layout = g_bodyLayout.load(std::memory_order_relaxed);
+        constexpr int layout = 0;  // the game's bones are x,y,z,w
         const double tn = QpcNow();
         while (g_smoothBusy.test_and_set(std::memory_order_acquire)) {
         }
@@ -1863,7 +1815,8 @@ bool g_usingPreferred = false;
 int g_headRunKind = -1, g_headRunCount = -1;  // the skeleton the head axes were learnt on
 std::mutex g_infoLock;
 std::vector<std::string> g_info;
-ULONGLONG g_testPickAt = 0;  // [Test] PickAfter=<s>: one PageUp on the full-body skeleton (stand-in)
+ULONGLONG g_testPickAt = 0;  // [Test] PickAfter=<s>: PageUp on the full-body skeleton (stand-in)
+int g_testPickLeft = 0;       // [Test] PickPresses=<n> (default 1), 0.5 s apart
 
 void SetInfo(std::vector<std::string> lines) {
     std::lock_guard<std::mutex> l(g_infoLock);
@@ -2035,113 +1988,33 @@ void ApplySettings() {
     g_arrowSide.store(g_cfg.arrowSide);
     g_arrowUp.store(g_cfg.arrowUp);
     g_aimTurn.store(g_cfg.aimTurn);
-    while (g_trackBusy.test_and_set(std::memory_order_acquire)) {
-    }
-    g_havePrint = g_cfg.havePrint;
-    if (g_havePrint) std::memcpy(g_print, g_cfg.print, sizeof g_print);
-    g_printOn.store(g_havePrint, std::memory_order_relaxed);
-    g_trackBusy.clear(std::memory_order_release);
     g_useBody.store(g_cfg.useBody);
-    if (g_cfg.bodyBone != g_bodyBone.load() || g_cfg.bodyLayout != g_bodyLayout.load() || g_cfg.bodyOff[0] != g_bodyOffX.load() ||
-        g_cfg.bodyOff[1] != g_bodyOffY.load() || g_cfg.bodyOff[2] != g_bodyOffZ.load()) {
-        g_bodyBone.store(-1, std::memory_order_release);  // never a half-changed spot
-        g_bodyOffX.store(g_cfg.bodyOff[0]), g_bodyOffY.store(g_cfg.bodyOff[1]), g_bodyOffZ.store(g_cfg.bodyOff[2]);
-        g_bodyLayout.store(g_cfg.bodyLayout);
-        g_bodyBone.store(g_cfg.bodyBone, std::memory_order_release);
+    if (g_cfg.boneId != g_boneId.load()) {  // another bone picked (or back to the head): start tracking afresh
+        g_boneId.store(g_cfg.boneId);
         g_trackSerial.fetch_add(1, std::memory_order_release);
     }
     if (!g_prefFromKey) g_prefCount = g_cfg.preferBones, g_prefKind = bones::QuatPos, g_prefModel = false;
-}
-
-// The fingerprint into the ini (and the settings in use).
-void SavePrint(const float pr[kPrintN][3]) {
-    std::wstring v;
-    for (int i = 0; i < kPrintN; ++i)
-        for (int c = 0; c < 3; ++c) {
-            wchar_t b[24];
-            swprintf(b, 24, L"%s%.4f", v.empty() ? L"" : L" ", pr[i][c]);
-            v += b;
-        }
-    WritePrivateProfileStringW(L"HeadCam", L"BodyHeadPrint", v.c_str(), g_ini.c_str());
-    g_cfg.havePrint = true;
-    std::memcpy(g_cfg.print, pr, sizeof g_cfg.print);
-}
-
-// Remember the bones around the head bone (worker; standing still). From then on a load or another gear finds it by
-// them, whatever its number.
-void TakePrint() {
-    float pr[kPrintN][3];
-    while (g_trackBusy.test_and_set(std::memory_order_acquire)) {
-    }
-    const KnownCopy k = g_known[g_knownNext ^ 1];  // the copy seen last
-    const int layout = g_bodyLayout.load(std::memory_order_relaxed);
-    const bool ok = k.arr && k.bone >= 0 && MakePrint(k.arr, k.bone, layout, pr);
-    if (ok) std::memcpy(g_print, pr, sizeof pr), g_havePrint = true, g_printOn.store(true, std::memory_order_relaxed);
-    g_trackBusy.clear(std::memory_order_release);
-    if (!ok) {
-        LOG("head bone: couldn't remember the bones around it (bone %d: fewer than %d within %.0f cm); trying again later",
-            k.bone, kPrintN, kPrintMaxDist * 100);
-        return;
-    }
-    SavePrint(pr);
-    LOG("head bone: the bones around bone %d remembered: after loads and in other gear it is found by them", k.bone);
 }
 
 // (0.7.2 read the gamepad's left trigger here from the worker; removed in 0.7.3: XInput calls from our thread go through
 // the Survival mod's XInput hook and would take its "new press" edges from the game. A crash on load followed 0.7.2,
 // cause unproven; this was the only new code running with the head camera off.)
 
-void SaveBodyHead(int bone, int layout, V3 off) {
-    wchar_t v[96];
-    swprintf(v, 96, L"%.4f %.4f %.4f", off.x, off.y, off.z);
-    WritePrivateProfileStringW(L"HeadCam", L"BodyHeadOffset", v, g_ini.c_str());
-    WritePrivateProfileStringW(L"HeadCam", L"BodyHeadLayout", layout ? L"1" : L"0", g_ini.c_str());
-    swprintf(v, 96, L"%d", bone);
-    WritePrivateProfileStringW(L"HeadCam", L"BodyHeadBone", v, g_ini.c_str());
-    g_cfg.bodyBone = bone, g_cfg.bodyLayout = layout, g_cfg.bodyOff[0] = off.x, g_cfg.bodyOff[1] = off.y, g_cfg.bodyOff[2] = off.z;
-}
-
-// No head bone saved yet (a new player, or the lines deleted): the bone whose neighbours sit as in the fingerprint -
-// the player's own if one is saved, else the one taken on the game's characters (kDefaultPrint). Found = saved, like a
-// pick, with this character's own fingerprint. False = not found (the skeleton search and PageUp still work).
-bool AutoFindHead(uintptr_t ch, int* scoreOut) {
-    const uintptr_t arr = BodyArray(ch);
-    if (!arr) return false;
-    const bool own = g_cfg.havePrint;
-    const int layout = own ? g_cfg.bodyLayout : 0;
-    const float(*pr)[3] = kDefaultPrint;
-    if (own) pr = g_cfg.print;
-    float mine[kPrintN][3];
-    int score = 0;
-    while (g_trackBusy.test_and_set(std::memory_order_acquire)) {
-    }
-    ReadBones(arr);
-    const int found = MatchPrintTab(pr, layout, -1, &score);
-    const float z = found >= 0 ? g_tab.p[found].z : 0.0f;
-    const bool made = found >= 0 && MakePrint(arr, found, layout, mine);
-    g_trackBusy.clear(std::memory_order_release);
-    *scoreOut = score;
-    if (found < 0) return false;
-    if (made) SavePrint(mine);
-    else SavePrint(pr);
-    SaveBodyHead(found, layout, V3{});
-    ApplySettings();
-    g_trackSerial.fetch_add(1, std::memory_order_release);
-    LOG("head bone: found by the bones around it (%d of %d in place, %s fingerprint): body bone %d, %.2f m up; saved", score,
-        kPrintN, own ? "your saved" : "the built-in", found, z);
-    return true;
-}
-
-// PageUp / PageDown on the full-body skeleton: the bones at head height (1.3..2.0 m above the feet now), in index
-// order. The first press takes the one nearest to the spot the camera is at; each press saves the pick (offset 0:
-// Forward / Up / Side place the camera from there). False = no full-body skeleton (the old bone keys then).
+// PageUp / PageDown on the full-body skeleton: the bones at head height (1.3..2.0 m above the feet now), in number
+// order, from the one in use (or the one nearest to the camera's spot). The pick is saved by its bone ID, so it is the
+// same bone after gear changes and loads; picking the head again empties BoneId. False = no bone list (the old bone
+// keys then).
 bool PickBodyBone(uintptr_t ch, int dir) {
     const uintptr_t arr = BodyArray(ch);
     alignas(16) float m[16];
     if (!arr || !hc::CharacterMatrix(ch, m)) return false;
+    bool isHead = true;
+    BoneList l;
+    const int cur = WantedBone(ch, &isHead, &l);
+    if (cur < 0) return false;
     std::vector<int> list;
     std::vector<V3> where;
-    for (int i = 0; i < kBodyMaxBones; ++i) {
+    for (int i = 0; i < l.count; ++i) {
         float q[4];
         V3 pos;
         if (!BodyEntry(arr, i, q, pos)) continue;
@@ -2152,30 +2025,31 @@ bool PickBodyBone(uintptr_t ch, int dir) {
         LOG("head bone: no full-body bone at head height (%.1f..%.1f m) right now", kPickMinZ, kPickMaxZ);
         return true;
     }
-    const int cur = g_bodyBone.load();
     int k = -1;
     for (size_t j = 0; j < list.size(); ++j)
         if (list[j] == cur) k = static_cast<int>(j);
-    const bool learnt = g_cfg.bodyOff[0] != 0 || g_cfg.bodyOff[1] != 0 || g_cfg.bodyOff[2] != 0;
-    if (k >= 0 && !learnt) {
+    if (k >= 0) {
         k = (k + dir + static_cast<int>(list.size())) % static_cast<int>(list.size());
-    } else {  // first pick (or from a learnt spot): the bone nearest to where the camera's head spot is now
+    } else {  // the bone in use is not at head height now (crouching?): the one nearest to the camera's spot
         const V3 h{g_headLX.load(), g_headLY.load(), g_headLZ.load()};
         float best = 1e9f;
+        k = 0;
         for (size_t j = 0; j < list.size(); ++j)
             if (const float d = hc::Len(where[j] - h); d < best) best = d, k = static_cast<int>(j);
-        if (!g_haveHeadL.load()) k = 0;
     }
-    float q[4];
-    V3 pos;
-    BodyEntry(arr, list[k], q, pos);
-    WritePrivateProfileStringW(L"HeadCam", L"BodyHeadPrint", L"", g_ini.c_str());
-    g_cfg.havePrint = false;
-    SaveBodyHead(list[k], 0, V3{});
+    const uint32_t id = ListId(l, list[k]);
+    if (!id) {
+        LOG("head bone: bone %d has no ID in the game's bone list; not picked", list[k]);
+        return true;
+    }
+    const bool head = id == kHeadId;
+    wchar_t v[16];
+    swprintf(v, 16, L"%08X", id);
+    WritePrivateProfileStringW(L"HeadCam", L"BoneId", head ? L"" : v, g_ini.c_str());
+    g_cfg.boneId = head ? 0 : id;
     ApplySettings();
-    g_trackSerial.fetch_add(1, std::memory_order_release);
-    LOG("head bone: body bone %d (%d of %zu at head height), %.2f m above the feet; saved", list[k], k + 1, list.size(),
-        ToWorld(m, pos).z - m[14]);
+    LOG("head bone: %s bone %d (ID %08X; %d of %zu at head height), %.2f m above the feet; saved", head ? "the head," : "picked",
+        list[k], id, k + 1, list.size(), ToWorld(m, where[k]).z - m[14]);
     return true;
 }
 
@@ -2214,13 +2088,13 @@ DWORD WINAPI Worker(LPVOID) {
     int bodyFails = 0, bodyChanges = 0;
     uintptr_t lastBodyArr = 0;
     ULONGLONG lastBodyLog = 0;
-    unsigned lastRefound = 0, lastRefoundLoad = 0;
-    V3 stillRoot{};
-    ULONGLONG stillSince = 0, lastPrintTry = 0, lastAutoFind = 0;
-    bool loggedAutoFail = false;
-    unsigned lastPrintFound = 0, lastInPlace = 0, lastFrozenEv = 0, lastFrozenNo = 0, lastSwimStarts = 0;
+    unsigned lastFrozenEv = 0, lastFrozenNo = 0, lastSwimStarts = 0;
+    ULONGLONG lastListPoll = 0, noListSince = 0;
+    int loggedListBone = -2, loggedListCount = -1, loggedListWay = -1;
+    uint32_t loggedMissingId = 0;
+    bool loggedWaysDiffer = false, loggedNoList = false;
     ULONGLONG lastFrozenLog = 0, lastStaleLog = 0, lastGameFovCheck = 0;
-    unsigned lastStale = 0, statStale = 0, lastHandBack = 0;
+    unsigned lastStale = 0, statStale = 0, lastHandBack = 0, lastNotArrow = 0;
     unsigned lastTalkStarts = 0, lastTalkEnds = 0, lastTalkFrames = 0;
     int loggedTalkAxis = -1;
     POINT lookCursor{};
@@ -2251,8 +2125,9 @@ DWORD WINAPI Worker(LPVOID) {
             noHeadTries = preferTries = upgradeTries = 0, upgradeAt = 0;
             g_fovBase.store(0);
             g_trackSerial.fetch_add(1, std::memory_order_release);  // a new character: find the head bone afresh
-            lastAutoFind = 0, loggedAutoFail = false;
             bodyWorks = loggedBodyMode = false, bodyFails = 0, lastBodyArr = 0;
+            loggedListBone = -2, loggedListCount = loggedListWay = -1, loggedMissingId = 0;
+            loggedWaysDiffer = loggedNoList = false, noListSince = 0;
         }
         if (const uintptr_t c = g_newCam.exchange(0))
             LOG("camera: a camera object near the player: %p (vtable exe+0x%llX), %.2f m from the feet", reinterpret_cast<void*>(c),
@@ -2267,7 +2142,6 @@ DWORD WINAPI Worker(LPVOID) {
         if (hu != loggedHeadUp && hu >= 0) LOG("head: the bone's top is %s (score %.2f of 1)", AxisName(hu), g_headUpScore.load());
         loggedHeadFwd = hf, loggedHeadUp = hu;
 
-        // The head bone found again under another number (gear change, a save loaded in other gear): log and keep it.
         if (const int r = g_aimDiagReady.exchange(0); r) {
             float d[4][6];
             for (int i = 0; i < 4; ++i)
@@ -2390,52 +2264,57 @@ DWORD WINAPI Worker(LPVOID) {
                 "until it came back (%u time(s) so far); its view moved %+.2f m right, %+.2f m up (ArrowSide / ArrowUp) "
                 "in %u frames; the aiming camera had been moved %+.2f m right, %+.2f m up", g_handBackDist.exchange(0), hb,
                 g_arrowSide.load(), g_arrowUp.load(), g_arrowShifted.exchange(0), g_arrowR.load(), g_arrowU.load());
+            LOG("camera:   taken for the arrow: the predator aim view (under %.2f x the usual field of view) %.1f s before",
+                kArrowZoom, std::min(99.9, g_handZoomAgo.load()));
             lastHandBack = hb;
+        }
+        if (const unsigned na = g_notArrows.load(); na != lastNotArrow && !g_notArrow.load()) {
+            LOG("camera: the game's camera went far (up to %.1f m) with the view narrowed (%.2f x the usual), but without "
+                "the predator arrow's aim view before it (an air assassination, a finisher?) - kept in first person (%u "
+                "time(s) so far)", g_notArrowDist.exchange(0), g_notArrowFov.load(), na);
+            lastNotArrow = na;
         }
         if (const unsigned se = g_staleEvents.load(); se != lastStale && now - lastStaleLog > 3000) {
             LOG("skeleton: the game stopped updating a copy of the body skeleton (%u time(s) since the last line); the "
                 "camera keeps the last live head spot meanwhile", se - lastStale);
             lastStale = se, lastStaleLog = now;
         }
-        if (const unsigned ip = g_inPlaceFound.load(); ip != lastInPlace) {
-            lastInPlace = ip;
-            LOG("head bone: the skeleton was rebuilt in place (same address, bones renumbered): number %d is now %d "
-                "(recognised by %d of %d neighbours)", g_inPlaceFrom.load(), g_inPlaceTo.load(), g_inPlaceScore.load(), kPrintN);
-        }
-        if (const unsigned pf = g_printFound.load(); pf != lastPrintFound) {
-            lastPrintFound = pf;
-            const int from = g_printFrom.load(), to = g_printTo.load();
-            if (to < 0)
-                LOG("head bone: not recognised by the bones around it (best %d of %d in place): kept number %d",
-                    g_printScore.load(), kPrintN, from);
-            else
-                LOG("head bone: recognised by the bones around it (%d of %d in place): number %d%s", g_printScore.load(),
-                    kPrintN, to, to == from ? " (as saved)" : (" (was " + std::to_string(from) + ")").c_str());
-        }
-        if (const unsigned r = g_refound.load(), rl = g_refoundLoad.load(); r != lastRefound || rl != lastRefoundLoad) {
-            LOG("head bone: the skeleton was %s: head bone %d is now number %d (%.1f cm from where it was)",
-                rl != lastRefoundLoad ? "loaded in other gear" : "rebuilt (gear change)", g_refFrom.load(), g_refTo.load(),
-                g_refDist.load() * 100);
-            lastRefound = r, lastRefoundLoad = rl;
-        }
-        if (const int b = g_bodyBone.load(); b >= 0 && b != g_cfg.bodyBone)
-            SaveBodyHead(b, g_cfg.bodyLayout, V3{g_cfg.bodyOff[0], g_cfg.bodyOff[1], g_cfg.bodyOff[2]});
-        // Standing still 5 s: remember the bones around the head bone, to find it again after loads and gear changes
-        // (not while the Mod Menu is open)
-        if (ch && bodyWorks && !ModMenuOpen()) {
-            alignas(16) float m[16];
-            if (hc::CharacterMatrix(ch, m)) {
-                const V3 root{m[12], m[13], m[14]};
-                if (hc::Len(root - stillRoot) > 0.02f || !stillSince) {
-                    stillRoot = root, stillSince = now;
-                } else if (now - stillSince > kPrintStillMs && !g_cfg.havePrint && g_haveLastPose &&
-                           (!lastPrintTry || now - lastPrintTry > kPrintRetryMs)) {
-                    lastPrintTry = now;
-                    TakePrint();
+        // The game's bone list: the camera bone's number and the way the list was found (logged when they change)
+        if (ch && g_useBody.load() && now - lastListPoll >= kListLogMs) {
+            lastListPoll = now;
+            bool isHead = true;
+            BoneList l;
+            const int bone = WantedBone(ch, &isHead, &l);
+            if (bone >= 0) {
+                if (loggedNoList) LOG("head bone: the game's bone list is back");
+                noListSince = 0, loggedNoList = false;
+                if (bone != loggedListBone || l.count != loggedListCount || l.way != loggedListWay) {
+                    LOG("head bone: %s is number %d of %d bones (the game's bone list, through %s)",
+                        isHead ? "the head" : "the picked bone", bone, l.count, WayName(l.way));
+                    loggedListBone = bone, loggedListCount = l.count, loggedListWay = l.way;
                 }
+                if (const uint32_t want = g_boneId.load(); want && isHead && want != loggedMissingId) {
+                    LOG("head bone: the picked bone (ID %08X) is not on this skeleton; the head meanwhile", want);
+                    loggedMissingId = want;
+                } else if (!isHead) {
+                    loggedMissingId = 0;
+                }
+                if (!loggedWaysDiffer) {  // once per character: both ways, side by side
+                    loggedWaysDiffer = true;
+                    BoneList a, b;
+                    const bool haveA = ListByWay(ch, 1, a), haveB = ListByWay(ch, 2, b);
+                    const int ha = haveA ? ListIndex(a, kHeadId) : -1, hb = haveB ? ListIndex(b, kHeadId) : -1;
+                    LOG("head bone: the bone list through the skeleton component: %s (head %d of %d); through the body "
+                        "skeleton: %s (head %d of %d)%s", haveA ? "found" : "NOT found", ha, haveA ? a.count : 0,
+                        haveB ? "found" : "NOT found", hb, haveB ? b.count : 0,
+                        haveA && haveB ? (a.entries == b.entries ? "; the same list" : "; two lists") : "");
+                }
+            } else if (!noListSince) {
+                noListSince = now;
+            } else if (!loggedNoList && now - noListSince > 1000) {
+                loggedNoList = true;
+                LOG("head bone: no bone list for 1 s (neither way); the skeleton search takes over meanwhile");
             }
-        } else {
-            stillSince = 0;
         }
 
         // Settings changed (by hand or by the Mod Menu)?
@@ -2472,33 +2351,21 @@ DWORD WINAPI Worker(LPVOID) {
             if (to >= 0) UseBone(to, "bone key (this skeleton only: a new skeleton starts at its highest bone)");
         }
         if (g_testPickAt && now >= g_testPickAt && ch) {  // stand-in test only
-            g_testPickAt = 0;
+            g_testPickAt = --g_testPickLeft > 0 ? now + 500 : 0;
             if (PickBodyBone(ch, 1)) searchAt = 0, upgradeAt = 0;
         }
-        // No head bone saved: look for it by the bones around it
-        if (ch && g_useBody.load() && g_bodyBone.load() < 0 && (!lastAutoFind || now - lastAutoFind > kAutoFindMs)) {
-            lastAutoFind = now;
-            int score = 0;
-            if (AutoFindHead(ch, &score)) {
-                searchAt = 0, upgradeAt = 0;
-            } else if (!loggedAutoFail && BodyArray(ch)) {
-                loggedAutoFail = true;
-                LOG("head bone: not found by the bones around it yet (best %d of %d in place); still looking - PageUp / "
-                    "PageDown pick one by hand", score, kPrintN);
-            }
-        }
-
         // The head bone on the full-body skeleton: when it works, no skeleton search is needed.
-        if (ch && g_bodyBone.load() >= 0 && g_useBody.load()) {
+        if (ch && g_useBody.load()) {
             V3 hm;
-            const bool ok = BodyHeadModel(ch, hm);
+            int hb = -1;
+            const bool ok = BodyHeadModel(ch, hm, &hb);
             if (ok) {
                 bodyFails = 0;
-                if (!bodyWorks) LOG("body head: using the learnt head spot on the full-body skeleton (body bone %d, %.2f m "
-                                    "above the feet); no skeleton search needed", g_bodyBone.load(), hm.z);
+                if (!bodyWorks) LOG("body head: using the full-body skeleton (bone %d by the game's bone list, %.2f m "
+                                    "above the feet); no skeleton search needed", hb, hm.z);
                 bodyWorks = true;
             } else if (bodyWorks && ++bodyFails >= 60) {  // ~1 s
-                LOG("body head: the learnt spot is not readable for 1 s; the skeleton search takes over meanwhile");
+                LOG("body head: the head spot is not readable for 1 s; the skeleton search takes over meanwhile");
                 bodyWorks = false;
                 if (!g_boneEntry.load() && !searchAt) searchAt = now;
             }
@@ -2529,7 +2396,7 @@ DWORD WINAPI Worker(LPVOID) {
         if (bodyWorks && !loggedBodyMode) loggedBodyMode = true;
         if (bodyWorks && searchAt) {
             searchAt = 0;
-            LOG("bones: search skipped: the learnt body head spot works");
+            LOG("bones: search skipped: the full-body skeleton's head works");
         }
         if (bodyWorks) upgradeAt = 0;
         if (g_gameCamMismatch.exchange(false) && !loggedMismatch) {
@@ -2666,10 +2533,13 @@ DWORD WINAPI Worker(LPVOID) {
         info.push_back(camhook::Installed() ? "camera hook: in place" : "camera hook: NOT FOUND (nothing will move)");
         if (!ch) info.push_back("no character (loading?)");
         else if (bodyWorks) {
-            const bool learnt = g_cfg.bodyOff[0] != 0 || g_cfg.bodyOff[1] != 0 || g_cfg.bodyOff[2] != 0;
+            const uint32_t id = g_boneId.load();
+            char what[64];
+            if (!id) std::snprintf(what, sizeof what, "the head, by the game's bone list");
+            else if (id == loggedMissingId) std::snprintf(what, sizeof what, "the head: the picked bone isn't here");
+            else std::snprintf(what, sizeof what, "picked by hand, ID %08X", id);
             std::snprintf(buf, sizeof buf, "head: full-body skeleton, bone %d (%s)   [%s]/[%s] other bones at head height",
-                          g_bodyBone.load(), learnt ? "learnt from the hood" : "picked, saved", KeyText(g_cfg.nextKey).c_str(),
-                          KeyText(g_cfg.prevKey).c_str());
+                          g_bodyBone.load(), what, KeyText(g_cfg.nextKey).c_str(), KeyText(g_cfg.prevKey).c_str());
             info.push_back(buf);
         } else if (searchAt || !g_boneEntry.load()) info.push_back(g_haveLocal.load() ? "finding the skeleton... (camera holds its spot)"
                                                                                     : "finding the skeleton...");
@@ -2742,8 +2612,10 @@ DWORD WINAPI InitThread(LPVOID) {
     ApplySettings();
     g_headOn.store(g_cfg.startOn);
     g_standIn = GetProcAddress(GetModuleHandleW(nullptr), "HeadCamTest_Character") != nullptr;
-    if (const UINT after = GetPrivateProfileIntW(L"Test", L"PickAfter", 0, g_ini.c_str()))
+    if (const UINT after = GetPrivateProfileIntW(L"Test", L"PickAfter", 0, g_ini.c_str())) {
         g_testPickAt = GetTickCount64() + after * 1000ull;
+        g_testPickLeft = static_cast<int>(GetPrivateProfileIntW(L"Test", L"PickPresses", 1, g_ini.c_str()));
+    }
     if (!hc::InitCharacter()) return 0;
     Sleep(2000);
     startup::HookSetupLock hookLock;

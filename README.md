@@ -10,23 +10,25 @@ For players: released on Nexus: [True First Person Camera](https://www.nexusmods
   rotation (+0x70) and field of view (+0x80) into the copy that is drawn. The plugin finds those 18 bytes by pattern
   and calls `OnCamera()` (`src/main.cpp`) just before the copy, on the game's camera thread, once per camera per
   frame. Cameras further than 15 m from the player (menus, the map) are left alone.
-- **The head**: the full-body skeleton (character +0x158 -> [vtable exe+0x40A3048] +0x158 -> +0x158 -> +0x10:
-  quaternion + model-space position per bone, ~680 entries). The game keeps two copies, swaps them every frame or
-  two, and rebuilds and **renumbers** them after gear changes. The head bone is therefore found by its
-  **fingerprint**: where its 16 nearest bones sit in its own frame (10 of 16 within 1.5 cm = a match). A copy not
-  seen before is searched for the bone where the head was a frame earlier; after a load, for the fingerprint.
-  A new player (no bone saved) is matched against a built-in fingerprint taken on the game's characters
-  (`kDefaultPrint`); the player's own is saved after 5 s standing still. A head bone that stops moving while the
-  body moves (the game stopped updating it) is followed through the nearest bone that still moves; a whole copy
-  that stops updating is replaced by the last live head spot.
-- **Without the full-body skeleton** (UseBodyHead=0, or before the head is found): a pointer search from the
+- **The head**: the full-body skeleton B (character +0x158 -> [vtable exe+0x40A3048] +0x158 -> B); its pose
+  array at [B +0x158], 0x20 bytes per bone: model-space position (x, y, z, 0) then quaternion (x, y, z, w), ~630-650
+  bones. The game keeps two copies, swaps them every frame or two, and rebuilds and **renumbers** the bones after
+  gear changes, so the head's number is looked up every frame in the game's own **bone list** (bone ID = CRC32 of
+  the bone's name; Head = 07C159A2): {u32 ID, u16 number} sorted by ID at [list +0x38], the count in
+  dword [list +0x40] >> 17. The list is at [B +0x140] (seen in the game), else the game's own way: the skeleton
+  component [[character +0x98] + byte [character +0x1C2] * 8] +0x2B0. The camera's spot is the head joint +
+  (0.139, 0, 0) in the head's frame (0.1.x read the bones half an entry off and was tuned on the next bone, which
+  sits there). A bone picked by hand (PageUp / PageDown, bones 1.3-2.0 m above the feet) is saved by its ID
+  (`BoneId`). A head bone that stops moving while the body moves (the game stopped updating it) is followed through
+  the nearest bone that still moves; a whole copy that stops updating is replaced by the last live head spot.
+- **Without the full-body skeleton** (UseBodyHead=0, or no bone list found for 1 s): a pointer search from the
   character for arrays of transforms on the body (`src/bones.cpp`); the 12-bone one (spine to head) is preferred.
 - **Placing the camera**: the head bone + `Forward` m along the view (`ForwardSlow` below 1.5-3.5 m/s,
   `ForwardRide` above 7-9 m/s: a galloping horse, ~12 m/s; running stays under ~6.5), `Up`, `Side`; the
   view keeps the game's rotation, turned so it meets the game's aim line `AimDistance` m ahead (the crosshair).
   Steps: the height follows the head over `StepSmooth` s (at most 4 cm above / 10 cm below it).
-- **Swimming / diving** (the head under 0.6 m above the feet, a head bone confirmed by its neighbours may be down
-  to 2 m below them): `ForwardSwim` instead of `Forward` and `UpSwim` m higher, blended in from 0.3 to 1 m/s in any
+- **Swimming / diving** (the head under 0.6 m above the feet; the head may be down to 2 m below them): `ForwardSwim`
+  instead of `Forward` and `UpSwim` m higher, blended in from 0.3 to 1 m/s in any
   direction (treading water keeps `ForwardSlow`); `UpSwim` fades out looking down (full to ~15 degrees down, none
   from ~37); no step smoothing; the game's narrower diving view is not aiming and its far diving camera not the
   predator arrow.
@@ -83,16 +85,24 @@ into the game, keeping the player's ini. `scripts\make-release.ps1` builds the p
 
 ## Testing without the game
 
-`build\Release\HeadCamTest.exe <folder> <seconds> <mode>` loads `<folder>\TrueFirstPersonCamera.asi` into a window
-with a fake character, skeleton and camera, runs it and prints `OK` / `FAIL` per check (exit code 0 = passed).
-The folder holds the test's `TrueFirstPersonCamera.ini`. Modes: `aim`, `aimgame`, `pick`, `zoom`, `hold`, `print`,
-`freeze`, `aimclear`, `stale`, `fov`, `step`, `arrow`, `autodef` (the built-in fingerprint finds the head), `ride`
+`python test\run-tests.py [folder] [scene ...]` runs every scene (or the ones named) side by side, each in a folder
+of its own with its own ini (written from the table in the script), and prints one OK / FAIL line per scene with
+its checks (all 18 take ~30 s). The folder defaults to `%TEMP%\tfpc-tests`; each scene's output and log stay there.
+
+`build\Release\HeadCamTest.exe <folder> <seconds> <mode>` (what the script runs) loads
+`<folder>\TrueFirstPersonCamera.asi` into a window with a fake character, skeleton (in the game's layout, with a
+bone list) and camera, runs it and prints `OK` / `FAIL` per check (exit code 0 = passed). Modes: `aim`, `aimgame`,
+`pick`, `zoom`, `hold`, `print` (the head and another bone swap numbers, the bone list says so), `freeze`,
+`aimclear`, `stale`, `fov`, `step`, `arrow` (the predator arrow: its 0.32 aim zoom, then the game's camera
+flies off: the game's view), `airkill` (a narrowed view, the feet falling, the game's camera 6.5 m out, no predator
+zoom: stays first person), `nolist` (no bone list: the skeleton search takes over), `ride`
 (5 m/s keeps `Forward`, 12 m/s uses `ForwardRide`), `swim` (the head 0.25 m above, then 0.40 m below the feet, with a
 narrower field of view and the game's camera 5.5 m away: the camera stays on the head), `talk` / `talkgame` (a
 dialogue: cuts to narrow lenses, the head turning, the right mouse button held and the mouse moved through the
 stand-in's raw input; first person along the head's front, or the game's shots with `DialogueFirstPerson=0`); what each
-one sets up and expects is described at its code. `[Test] PickAfter=<s>` in the ini presses PageUp once (the
-`pick` test). The print-type tests start on another bone on purpose, so their first "head camera" check reads FAIL.
+one sets up and expects is described at its code. `[Test] PickAfter=<s>` (and `PickPresses=<n>`, 0.5 s apart) in
+the ini presses PageUp (the `pick` test).
+
 ## Licence
 
 MIT (see `LICENSE`). Built with Dear ImGui (MIT) and MinHook (BSD 2-clause).
