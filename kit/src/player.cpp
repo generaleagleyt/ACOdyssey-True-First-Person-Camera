@@ -3,11 +3,14 @@
 #include <windows.h>
 #include <MinHook.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
+#include <string>
 #include <vector>
 
 #include "inventory.h"
@@ -340,6 +343,9 @@ bool HookSetHealth(uintptr_t fn) {
     return false;
 }
 
+// Finds the FireComponent / FireParticle vtables (water state); defined with the water code below.
+void FindFireClasses(HMODULE exe);
+
 uintptr_t CallTarget(uintptr_t insn) {
     if (*reinterpret_cast<const uint8_t*>(insn) != 0xE8) return 0;
     return insn + 5 + *reinterpret_cast<const int32_t*>(insn + 1);
@@ -363,6 +369,7 @@ bool Init() {
             g_level = lv();
             LOG("player: stand-in level %d", g_level.load());
         }
+        FindFireClasses(exe);
         return true;
     }
     g_dataGlobal = inventory::ManagerGlobal();
@@ -371,6 +378,7 @@ bool Init() {
         return false;
     }
     LOG("player: player data pointer at exe+0x%llX", static_cast<unsigned long long>(g_dataGlobal - Base()));
+    FindFireClasses(exe);
     int count = 0;
     bool hooked = false;  // another plugin (e.g. ACO Research) hooked the routine first
     const uintptr_t fn = sigscan::FindFunction(kSigMaxHealth, &count, &hooked);
@@ -550,66 +558,194 @@ int Hurt(int amount, int floorHp) {
     return SetHealthTo(to) ? to : -1;
 }
 
-// The "in water" flags: blocks inside the character that are not at a fixed place (0xEB0 in one session,
-// 0x910 and 0xC80 in another), so they are found by their shape: 8 bytes FF, then at +0x28 two floats 1.0, at
-// +0x34 the float 0.6; the flag byte is at +0x3F (1 in water). The first block is 1 in any water (knee-deep,
-// swimming, diving), a second one (when present) only in deeper water. Both 0 on land, wet or not, and in puddles.
-constexpr size_t kWaterScanBytes = 0x2000;
+namespace {
+
+// ---- Water -----------------------------------------------------------------------------
+// "In water" is kept by the character's FireComponent (a burning character; water puts the fire out). It has two
+// FireParticle objects (two points on the body), each holding a small water block: 8 bytes FF, at +0x28 two floats
+// 1.0, at +0x34 the float 0.6, and the flag byte at +0x3F (1 = in water). The first particle (lower on the body) is
+// in water whenever the character is (knee-deep, swimming, diving), the second only in deeper water. Both 0 on land,
+// wet or not, and in puddles.
+// The FireComponent sits inside the character, after a part of the character whose size differs from one load to
+// the next (0x330 in one session, 0x8D0 in another): so it is found by its vtable, and checked by its owner pointer
+// (+0x10 = the character). Each particle points back at its FireComponent (+0x38). Found from memory snapshots of
+// the 2026-11-29 swim research (SurvivalSaves\probe*). Survival 0.3.0 scanned only the first 0x2000 bytes of the
+// character for the block's shape, and found nothing once that first part had grown (a long play session with
+// several loads): the waterskin then never refilled until the game was restarted.
+constexpr const char* kFireComponentClass = "FireComponent";
+constexpr const char* kFireParticleClass = "FireParticle";
+constexpr uintptr_t kFireOwnerAt = 0x10;          // FireComponent + 0x10: the character it belongs to
+constexpr uintptr_t kParticleOwnerAt = 0x38;      // FireParticle + 0x38: its FireComponent
+constexpr uintptr_t kParticleBlockAt = 0xF0;      // FireParticle + 0xF0: its water block
+constexpr size_t kFireScanBytes = 0x10000;        // how far into the character the FireComponent is looked for
+constexpr size_t kParticleScanBytes = 0x2000;     // how far after the FireComponent its particles are looked for
+constexpr size_t kWaterShapeScanBytes = 0x2000;   // fallback (no vtables): the block's shape in the character
+constexpr size_t kWaterChunk = 0x1000;            // memory is read in pieces this size
+constexpr size_t kMaxWaterFlags = 4;
 constexpr uint64_t kWaterSigFF = ~0ull;
 constexpr uintptr_t kWaterSigOnesAt = 0x28;
 constexpr uint64_t kWaterSigOnes = 0x3F8000003F800000ull;
 constexpr uintptr_t kWaterSigPointSixAt = 0x34;
 constexpr uint32_t kWaterSigPointSix = 0x3F19999Au;
 constexpr uintptr_t kWaterFlagAt = 0x3F;
+constexpr size_t kWaterBlockBytes = kWaterFlagAt + 1;
 
-// Flag bytes of the water blocks found in the character now (offsets from the character), up to 4.
-std::vector<uintptr_t> WaterFlags(uintptr_t ch) {
+uintptr_t g_fireVt = 0, g_particleVt = 0;  // 0 = not found: the shape scan is used instead
+
+// Where the water flags of the last character were found (offsets from the character). Checked again on every use,
+// searched again when the check fails or the character changed.
+std::mutex g_waterMutex;
+uintptr_t g_waterChar = 0;
+uintptr_t g_fireAt = 0;          // the FireComponent's offset (0 = found by shape, or not at all)
+std::vector<uintptr_t> g_waterFlags;
+uintptr_t g_waterLoggedChar = 0; // the character the search result was last written to the log for
+
+bool IsWaterBlock(const uint8_t* b) {
+    uint64_t ff, ones;
+    uint32_t six;
+    std::memcpy(&ff, b, 8);
+    std::memcpy(&ones, b + kWaterSigOnesAt, 8);
+    std::memcpy(&six, b + kWaterSigPointSixAt, 4);
+    return ff == kWaterSigFF && ones == kWaterSigOnes && six == kWaterSigPointSix && b[kWaterFlagAt] <= 1;
+}
+
+// The first `want` bytes of the character (fewer if its memory ends sooner).
+std::vector<uint8_t> ReadCharacter(uintptr_t ch, size_t want) {
+    std::vector<uint8_t> buf(want);
+    size_t got = 0;
+    while (got < want && Read(ch + got, &buf[got], kWaterChunk)) got += kWaterChunk;
+    buf.resize(got);
+    return buf;
+}
+
+uint64_t Qword(const std::vector<uint8_t>& b, size_t at) {
+    uint64_t v = 0;
+    if (at + 8 <= b.size()) std::memcpy(&v, &b[at], 8);
+    return v;
+}
+
+// Through the FireComponent: the flag offsets in body order (lower point first). Writes the component's offset.
+std::vector<uintptr_t> FindFireFlags(uintptr_t ch, uintptr_t& fireAt) {
     std::vector<uintptr_t> out;
-    static std::vector<uint8_t> buf(kWaterScanBytes);
-    for (size_t off = 0; off < kWaterScanBytes; off += 0x100)
-        if (!Read(ch + off, &buf[off], 0x100)) std::memset(&buf[off], 0, 0x100);
-    for (size_t o = 0; o + kWaterFlagAt < kWaterScanBytes && out.size() < 4; o += 8) {
-        uint64_t ff, ones;
-        uint32_t six;
-        std::memcpy(&ff, &buf[o], 8);
-        if (ff != kWaterSigFF) continue;
-        std::memcpy(&ones, &buf[o + kWaterSigOnesAt], 8);
-        std::memcpy(&six, &buf[o + kWaterSigPointSixAt], 4);
-        if (ones == kWaterSigOnes && six == kWaterSigPointSix && buf[o + kWaterFlagAt] <= 1) out.push_back(o + kWaterFlagAt);
-    }
+    fireAt = 0;
+    const std::vector<uint8_t> b = ReadCharacter(ch, kFireScanBytes);
+    for (size_t o = 0; o + 8 <= b.size(); o += 8)
+        if (Qword(b, o) == g_fireVt && Qword(b, o + kFireOwnerAt) == ch) {
+            fireAt = o;
+            break;
+        }
+    if (!fireAt) return out;
+    const uint64_t fireAddr = ch + fireAt;
+    const size_t end = (std::min)(b.size(), fireAt + kParticleScanBytes);
+    for (size_t p = fireAt + 8; p + kParticleBlockAt + kWaterBlockBytes <= end && out.size() < kMaxWaterFlags; p += 8)
+        if (Qword(b, p) == g_particleVt && Qword(b, p + kParticleOwnerAt) == fireAddr && IsWaterBlock(&b[p + kParticleBlockAt]))
+            out.push_back(p + kParticleBlockAt + kWaterFlagAt);
     return out;
 }
+
+// Fallback without the vtables (the stand-in without its fire classes, or a game version where they moved): the
+// block's shape in the first part of the character (0.3.0's way).
+std::vector<uintptr_t> FindShapeFlags(uintptr_t ch) {
+    std::vector<uintptr_t> out;
+    const std::vector<uint8_t> b = ReadCharacter(ch, kWaterShapeScanBytes);
+    for (size_t o = 0; o + kWaterBlockBytes <= b.size() && out.size() < kMaxWaterFlags; o += 8)
+        if (IsWaterBlock(&b[o])) out.push_back(o + kWaterFlagAt);
+    return out;
+}
+
+// Still the same blocks? (The character may have been rebuilt at the same address.)
+bool StillWaterFlags(uintptr_t ch) {
+    if (g_waterFlags.empty()) return false;
+    if (g_fireAt) {
+        uint64_t vt = 0, owner = 0;
+        if (!Read(ch + g_fireAt, &vt, 8) || !Read(ch + g_fireAt + kFireOwnerAt, &owner, 8) || vt != g_fireVt || owner != ch) return false;
+    }
+    for (uintptr_t f : g_waterFlags) {
+        uint8_t b[kWaterBlockBytes];
+        if (!Read(ch + f - kWaterFlagAt, b, sizeof b) || !IsWaterBlock(b)) return false;
+    }
+    return true;
+}
+
+// The flag offsets of the water blocks in the character now (empty = not found). Caller holds g_waterMutex.
+const std::vector<uintptr_t>& WaterFlags(uintptr_t ch) {
+    if (ch == g_waterChar && StillWaterFlags(ch)) return g_waterFlags;
+    g_waterChar = ch;
+    g_fireAt = 0;
+    g_waterFlags.clear();
+    if (g_fireVt && g_particleVt) g_waterFlags = FindFireFlags(ch, g_fireAt);
+    const bool byFire = !g_waterFlags.empty();
+    if (!byFire) g_waterFlags = FindShapeFlags(ch);
+    if (ch != g_waterLoggedChar) {  // once per character: where the flags are, or why not
+        g_waterLoggedChar = ch;
+        std::string at;
+        for (uintptr_t f : g_waterFlags) {
+            char b[24];
+            std::snprintf(b, sizeof b, "%s+0x%llX", at.empty() ? "" : ", ", static_cast<unsigned long long>(f));
+            at += b;
+        }
+        if (byFire)
+            LOG("player: water flags at character %s (its FireComponent at +0x%llX)", at.c_str(), static_cast<unsigned long long>(g_fireAt));
+        else if (!g_waterFlags.empty())
+            LOG("player: water flags at character %s (found by their shape)", at.c_str());
+        else if (g_fireVt && g_particleVt)
+            LOG("player: no water flags in the character (FireComponent %s within 0x%llX bytes)", g_fireAt ? "found, but not its particles" : "not found",
+                static_cast<unsigned long long>(kFireScanBytes));
+        else
+            LOG("player: no water flags in the character (shape scan of 0x%llX bytes)", static_cast<unsigned long long>(kWaterShapeScanBytes));
+    }
+    return g_waterFlags;
+}
+
+void FindFireClasses(HMODULE exe) {
+    using TestFireFn = void (*)(uintptr_t* component, uintptr_t* particle);
+    if (auto test = reinterpret_cast<TestFireFn>(GetProcAddress(exe, "SurvivalTest_FireClasses"))) {
+        test(&g_fireVt, &g_particleVt);
+        LOG("player: stand-in fire classes (water state through the FireComponent)");
+        return;
+    }
+    if (g_test) {
+        LOG("player: the stand-in has no fire classes; water state by the blocks' shape");
+        return;
+    }
+    int fns = 0, vts = 0;
+    g_fireVt = sigscan::FindVtable(kFireComponentClass, &fns, &vts);
+    if (!g_fireVt) LOG("player: %s vtable not found (type functions %d, vtables %d)", kFireComponentClass, fns, vts);
+    g_particleVt = sigscan::FindVtable(kFireParticleClass, &fns, &vts);
+    if (!g_particleVt) LOG("player: %s vtable not found (type functions %d, vtables %d)", kFireParticleClass, fns, vts);
+    if (g_fireVt && g_particleVt)
+        LOG("player: water state through %s (vtable exe+0x%llX) and %s (exe+0x%llX)", kFireComponentClass,
+            static_cast<unsigned long long>(g_fireVt - Base()), kFireParticleClass, static_cast<unsigned long long>(g_particleVt - Base()));
+    else
+        LOG("player: water state by the blocks' shape in the first 0x%llX bytes of the character (may miss them)",
+            static_cast<unsigned long long>(kWaterShapeScanBytes));
+}
+
+}  // namespace
 
 Water WaterState() {
     const uintptr_t ch = Character();
     if (!ch) return Water::Unknown;
-    const std::vector<uintptr_t> flags = WaterFlags(ch);
+    std::lock_guard<std::mutex> lock(g_waterMutex);
+    const std::vector<uintptr_t>& flags = WaterFlags(ch);
     if (flags.empty()) return Water::Unknown;
-    uint8_t first = 0, any = 0;
+    uint8_t any = 0, deep = 0;
     for (size_t i = 0; i < flags.size(); ++i) {
         uint8_t v = 0;
         Read(ch + flags[i], &v, 1);
-        if (i == 0) first = v;
         any |= v;
+        if (i > 0) deep |= v;
     }
     if (!any) return Water::Land;
     // Two blocks and only the first set: shallow water (knee-deep); otherwise swimming or diving.
-    (void)first;
-    if (flags.size() >= 2) {
-        uint8_t deep = 0;
-        for (size_t i = 1; i < flags.size(); ++i) {
-            uint8_t v = 0;
-            Read(ch + flags[i], &v, 1);
-            deep |= v;
-        }
-        if (!deep) return Water::Wading;
-    }
+    if (flags.size() >= 2 && !deep) return Water::Wading;
     return Water::Swimming;
 }
 
 std::string WaterDebug() {
     const uintptr_t ch = Character();
     if (!ch) return "no character";
+    std::lock_guard<std::mutex> lock(g_waterMutex);
     std::string s;
     for (uintptr_t f : WaterFlags(ch)) {
         uint8_t v = 0;

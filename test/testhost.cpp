@@ -4,7 +4,8 @@
 // while the drawn camera is within 0.5 m of the head, like the game.
 //
 // Usage: HeadCamTest.exe <plugin folder> <seconds> [aim | aimgame | pick | zoom | hold | print | freeze | aimclear |
-//        stale | fov | step | arrow | airkill | ride | swim | talk | talkgame | nolist]   (each mode's setup and checks are described where it is set below)
+//        stale | fov | step | arrow | airkill | ride | swim | talk | talkgame | nolist | fade | sneak | sneakoff | head]
+//        (each mode's setup and checks are described where it is set below)
 // Prints the camera's drawn position at a few moments and "head camera ... OK/FAIL". With "aim" the game "aims" from
 // 16 to 22 s (its field of view drops from 1.0 to 0.8) and the drawn camera must sit on the game's aim line at 20 s
 // (x 100, z 51.6: straight ahead of the game camera) with AimShift=1: "aim line OK/FAIL". "aimgame" (AimShift=0,
@@ -14,7 +15,17 @@
 // PageUps step from the head (37) to bones 38 and 39; the drawn camera must sit on 39 (100.00, 200.10, 51.56) from
 // 12 s on, also after the rebuild at 18 s, and after the body skeleton is rebuilt somewhere else at 20 s with its bones
 // renumbered (the head becomes 12, bone 39 becomes 13; the bone list says so); the ini must keep BoneId=10000027.
+// "fade" (0.3.0, NoSceneryFade): a real DirectX 11 device and swapchain on the window (Present every 10 ms, so the
+// plugin's overlay finds the device and the plugin hooks its context), and four 2048-byte constant buffers written every
+// step the way the game writes its PassParams (fade switch 1, 1, CameraTAAFadeStartDist 2.0 at +8, eyePosition and
+// last frame's at +0x10 / +0x20): A by Map(WRITE_DISCARD) with the eye on the drawn camera, B the same by
+// UpdateSubresource, C by Map with the eye 20 m away (a shadow or reflection view), D by Map with the eye on the camera
+// but a first value of 7 (not PassParams). From 9 to 11.5 s (the head camera is drawn from ~8 s) A and B must read 0 at
+// +8, C and D 2.0. At 12 s the host
+// writes NoSceneryFade=0 to the ini (the Mod Menu's way): from 14 s A must read 2.0 again. Runs of 30 s or more
+// skip that (stays on), for the plugin's 30 s stats line in its log.
 #include <windows.h>
+#include <d3d11.h>
 
 #include <cmath>
 #include <algorithm>
@@ -23,6 +34,8 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <utility>
+#include <initializer_list>
 
 // The full-body skeleton's bones as the game lays them out: 0x20 bytes each, position (x, y, z, 0) then rotation
 // (x, y, z, w). E(c, i)[k] reads them in the order the tests were written in: k 0..3 the rotation, 4..6 the position.
@@ -66,6 +79,127 @@ __declspec(allocate(".hcsite")) unsigned char kFakeCamera[] = {
     0x48, 0x8D, 0xBE, 0xA0, 0x00, 0x00, 0x00, 0x8B, 0x86, 0x80, 0x00, 0x00, 0x00,
     0x66, 0x0F, 0x7F, 0x86, 0x90, 0x00, 0x00, 0x00, 0x66, 0x0F, 0x7F, 0x0F, 0x89, 0x86, 0xB0, 0x00, 0x00, 0x00,
     0x48, 0x83, 0xC4, 0x28, 0x5F, 0x5E, 0xC3};
+
+// The game's "is this character in a dialogue?" routine (exe+0x21E3AB0, same bytes), its state lookup (here: returns
+// the qword at +64, the fake state object) and its state test (here: the byte at state object + the state's number:
+// +0x4C dialogue, +0x04 on foot). Found by the plugin by its bytes like the game's; "talkcut" breaks byte 0 so it is not found.
+__declspec(allocate(".hcsite")) unsigned char kFakeInDialogue[72] = {
+    0x48, 0x83, 0xEC, 0x28, 0x48, 0x8B, 0xCA, 0xE8, 0x24, 0x00, 0x00, 0x00,  // sub rsp,28h; mov rcx,rdx; call +48
+    0x48, 0x85, 0xC0, 0x74, 0x18, 0xBA, 0x4C, 0x00, 0x00, 0x00, 0x48, 0x8B, 0xC8,  // test; jz +41; mov edx,4Ch; mov rcx,rax
+    0xE8, 0x1A, 0x00, 0x00, 0x00, 0x84, 0xC0, 0x74, 0x07, 0xB0, 0x01, 0x48, 0x83, 0xC4, 0x28, 0xC3,  // call +56 ... ret 1
+    0x32, 0xC0, 0x48, 0x83, 0xC4, 0x28, 0xC3,                    // ret 0
+    0x48, 0x8B, 0x05, 0x09, 0x00, 0x00, 0x00, 0xC3,              // +48: mov rax,[rip+9] (= +64); ret
+    0x8B, 0xD2, 0x0F, 0xB6, 0x04, 0x11, 0xC3, 0xCC,              // +56: mov edx,edx; movzx eax, byte [rcx+rdx]; ret
+    0, 0, 0, 0, 0, 0, 0, 0};                                     // +64: the state object
+// The game's light-rig sync (exe+0x2B719A0): its first 57 bytes as in the game, then a call to FakeSyncImpl (the
+// imm64 at +59, set at start) and the epilogue. +120: the qword its stack-cookie read points at.
+__declspec(allocate(".hcsite")) unsigned char kFakeSync[128] = {
+    0x48, 0x89, 0x5C, 0x24, 0x20, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57,  // mov [rsp+20h],rbx; pushes
+    0x48, 0x8D, 0x6C, 0x24, 0xD9, 0x48, 0x81, 0xEC, 0x00, 0x01, 0x00, 0x00,                          // lea rbp; sub rsp,100h
+    0x48, 0x8B, 0x05, 0x55, 0x00, 0x00, 0x00, 0x48, 0x33, 0xC4, 0x48, 0x89, 0x45, 0x1F,              // the cookie (+120)
+    0x44, 0x8B, 0xA9, 0xB8, 0x00, 0x00, 0x00, 0x48, 0x8D, 0x45, 0x0B, 0x45, 0x8B, 0x78, 0x08,        // the game's first reads
+    0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xD0,                                                  // mov rax, impl; call rax
+    0x48, 0x81, 0xC4, 0x00, 0x01, 0x00, 0x00, 0x41, 0x5F, 0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C,        // add rsp; pops
+    0x5F, 0x5E, 0x5D, 0x48, 0x8B, 0x5C, 0x24, 0x20, 0xC3};
+static uint8_t* g_lighting = nullptr;       // +0xB0 the lit rigs' keys, +0xB8 count << 17
+static uint8_t* g_rigKey[3] = {};           // keys: +0x50 handle, +0x58 id
+static uintptr_t g_litKeys[16];
+static int g_tornDown = 0;
+// The "game": light the wanted rigs, tear down the lit ones not wanted
+static uintptr_t FakeSyncImpl(uintptr_t lighting, uintptr_t, uintptr_t wanted) {
+    const uintptr_t* items = *reinterpret_cast<uintptr_t**>(wanted);
+    const unsigned n = *reinterpret_cast<uint32_t*>(wanted + 8) >> 17;
+    const uintptr_t* lit = *reinterpret_cast<uintptr_t**>(lighting + 0xB0);
+    const unsigned nl = *reinterpret_cast<uint32_t*>(lighting + 0xB8) >> 17;
+    for (unsigned i = 0; i < nl; ++i) {
+        bool found = false;
+        for (unsigned j = 0; j < n; ++j) found = found || items[j] == lit[i];
+        if (!found) ++g_tornDown;
+    }
+    for (unsigned j = 0; j < n && j < 16; ++j) g_litKeys[j] = items[j];
+    *reinterpret_cast<uintptr_t**>(lighting + 0xB0) = g_litKeys;
+    *reinterpret_cast<uint32_t*>(lighting + 0xB8) = n << 17;
+    return 0;
+}
+// The game syncs: wanted = the given keys
+static void GameSyncsLights(std::initializer_list<int> keys) {
+    uintptr_t items[4];
+    int n = 0;
+    for (int k : keys) items[n++] = reinterpret_cast<uintptr_t>(g_rigKey[k]);
+    struct {
+        uintptr_t* items;
+        uint32_t word, pad;
+    } hdr{items, static_cast<uint32_t>(n) << 17, 0};
+    using Fn = uintptr_t (*)(uintptr_t, uintptr_t, void*, uintptr_t);
+    reinterpret_cast<Fn>(static_cast<void*>(kFakeSync))(reinterpret_cast<uintptr_t>(g_lighting), 0, &hdr, 0);
+}
+// The game's per-rig update (exe+0x2B7B5E0): its first 59 bytes as in the game (they run: pushes, reads), then undo
+// them and jump to FakeRigImpl (imm64 at +73); +0x124 "call Place" and +0x15D "jmp Bright" (rel32 set at start),
+// only read by the mod.
+__declspec(allocate(".hcsite")) unsigned char kFakeRig[0x170] = {
+    0x48, 0x89, 0x4C, 0x24, 0x08, 0x53, 0x55, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x48, 0x83, 0xEC, 0x20,  // save, pushes
+    0x48, 0x8B, 0xAC, 0x24, 0x90, 0x00, 0x00, 0x00, 0x45, 0x0F, 0xB6, 0xF1, 0x45, 0x0F, 0xB6, 0xE0,        // reads
+    0x44, 0x0F, 0xB6, 0xEA, 0x48, 0x85, 0xED, 0x0F, 0x84, 0x00, 0x00, 0x00, 0x00,                          // je +0
+    0x48, 0x8B, 0x9C, 0x24, 0x80, 0x00, 0x00, 0x00, 0x48, 0x89, 0x74, 0x24, 0x58,                          // (59 bytes)
+    0x48, 0x83, 0xC4, 0x20, 0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C, 0x5D, 0x5B,                                // undo
+    0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xE0};                                                       // jmp impl
+struct FakeLight {
+    float pad[4];
+    float pos[3];  // +0x10: where Place put it
+    float pad2[9];
+    float target;  // +0x40: Bright's target
+};
+static FakeLight g_light;
+static uintptr_t g_lightList[1] = {reinterpret_cast<uintptr_t>(&g_light)};
+static uint8_t g_rigInst[0x60];  // +0x18 its lights, +0x20 count << 17
+alignas(16) static uint8_t g_frameNpc[0x90], g_frameMe[0x90];  // the shot's frame: origin at +0x40
+static bool FakePlace(uintptr_t inst, uintptr_t frame, uintptr_t) {
+    FakeLight* l = *reinterpret_cast<FakeLight**>(*reinterpret_cast<uintptr_t*>(inst + 0x18));
+    std::memcpy(l->pos, reinterpret_cast<void*>(frame + 0x40), 12);
+    return true;
+}
+static void FakeBright(uintptr_t inst, float v, bool) {
+    FakeLight* l = *reinterpret_cast<FakeLight**>(*reinterpret_cast<uintptr_t*>(inst + 0x18));
+    l->target = v > 0 ? v : 0;
+}
+// The "game": place the rig by the shot, on (0.8) or off
+static void FakeRigImpl(uintptr_t, uintptr_t on, uintptr_t, uintptr_t, uintptr_t, uintptr_t frame, uintptr_t item,
+                        uintptr_t, uintptr_t inst) {
+    FakePlace(inst, frame, item);
+    FakeBright(inst, (on & 1) ? 0.8f : 0.0f, false);
+}
+// The game updates rig 0: on or off, in the NPC's shot or the player's
+static void GameUpdatesRig(bool on, bool npcShot) {
+    using Fn = void (*)(uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t);
+    const uintptr_t item = reinterpret_cast<uintptr_t>(g_rigKey[0]);
+    reinterpret_cast<Fn>(static_cast<void*>(kFakeRig))(0, on, 0, 0, 0, reinterpret_cast<uintptr_t>(npcShot ? g_frameNpc : g_frameMe),
+                                                       item, item, reinterpret_cast<uintptr_t>(g_rigInst));
+}
+static bool LightAtNpc() { return g_light.pos[0] > 104.9f && g_light.pos[0] < 105.1f; }
+static int LitCount() { return static_cast<int>(*reinterpret_cast<uint32_t*>(g_lighting + 0xB8) >> 17); }
+static uint8_t* g_stateObj = nullptr;  // +0xB00 -> one state set (masks at +8, +0x10), count 1 at +0xB08; +state: on
+static void PokeFake(size_t at, const void* v, size_t n) {
+    DWORD old = 0;
+    VirtualProtect(kFakeInDialogue, sizeof kFakeInDialogue, PAGE_EXECUTE_READWRITE, &old);
+    std::memcpy(kFakeInDialogue + at, v, n);
+    VirtualProtect(kFakeInDialogue, sizeof kFakeInDialogue, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), kFakeInDialogue, sizeof kFakeInDialogue);
+}
+// The game's dialogue state (0x4C: the second mask's bit 11) on / off
+static void SetTalkState(bool on) {
+    g_stateObj[0x4C] = on ? 1 : 0;
+    uint64_t* m = reinterpret_cast<uint64_t*>(*reinterpret_cast<uint8_t**>(*reinterpret_cast<uint8_t**>(g_stateObj + 0xB00)) + 8);
+    m[1] = on ? m[1] | (1ull << 11) : m[1] & ~(1ull << 11);
+}
+static bool LogHas(const std::wstring& path, const char* text) {
+    FILE* f = _wfopen(path.c_str(), L"rb");
+    if (!f) return false;
+    std::string all;
+    char buf[4096];
+    for (size_t n; (n = std::fread(buf, 1, sizeof buf, f)) > 0;) all.append(buf, n);
+    std::fclose(f);
+    return all.find(text) != std::string::npos;
+}
 
 static const uint64_t kFakeVtable[4] = {1, 2, 3, 4};  // a "vtable" inside the exe image
 static uint8_t* g_char = nullptr;
@@ -117,6 +251,12 @@ static volatile float g_riseSpeed = 0.0f, g_rideRelZ = 0.0f;
 static volatile bool g_bob = false;
 static volatile float g_farY = 0.0f;
 static bool g_fadeSim = false;     // "stale": the game sets the player's fade amount to 0 before each camera frame
+// "head": the camera thread stops calling the camera copy while set (a menu without a camera of its own); after each
+// copy it "renders": every proxy here whose +0x138 is 0 (told to drop its drawing, or new) prepares again (+0x138 = 1),
+// counted in g_prepared
+static volatile bool g_pauseCam = false;
+static uint8_t* volatile g_proxies[8] = {};
+static volatile int g_prepared[8] = {};
 static int g_fadeOnes = 0, g_fadeN = 0;
 static DWORD WINAPI CameraThread(LPVOID) {
     using Fn = void (*)(void*);
@@ -124,6 +264,10 @@ static DWORD WINAPI CameraThread(LPVOID) {
     LARGE_INTEGER qf, last{};
     QueryPerformanceFrequency(&qf);
     while (g_run) {
+        if (g_pauseCam) {
+            Sleep(16);
+            continue;
+        }
         LARGE_INTEGER qn;
         QueryPerformanceCounter(&qn);
         if (g_rideSpeed > 0 && last.QuadPart) {
@@ -152,6 +296,9 @@ static DWORD WINAPI CameraThread(LPVOID) {
         g_rideRel = reinterpret_cast<float*>(g_cam + 0x90)[1] - reinterpret_cast<float*>(g_char + 0x20)[13];
         g_rideRelZ = reinterpret_cast<float*>(g_cam + 0x90)[2] - reinterpret_cast<float*>(g_char + 0x20)[14];
         if (g_fadeSim) ++g_fadeN, g_fadeOnes += *reinterpret_cast<float*>(g_char + 0xAC) == 1.0f;
+        for (int i = 0; i < 8; ++i)
+            if (uint8_t* x = g_proxies[i]; x && *reinterpret_cast<uint64_t*>(x + 0x138) == 0)
+                *reinterpret_cast<uint64_t*>(x + 0x138) = 1, ++g_prepared[i];
         const float* drawn = reinterpret_cast<float*>(g_cam + 0x90);
         const float* head = reinterpret_cast<float*>(g_bones + (kBones - 1) * 64 + 48);
         const float dx = drawn[0] - head[0], dy = drawn[1] - head[1], dz = drawn[2] - head[2];
@@ -162,6 +309,79 @@ static DWORD WINAPI CameraThread(LPVOID) {
 }
 
 static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) { return DefWindowProcW(h, m, w, l); }
+
+// "fade": the game's PassParams constant buffer, as the game fills it
+struct FadeRig {
+    ID3D11Device* dev = nullptr;
+    ID3D11DeviceContext* ctx = nullptr;
+    IDXGISwapChain* swap = nullptr;
+    ID3D11Buffer* buf[4] = {};    // A Map, B UpdateSubresource, C another eye, D not PassParams
+    ID3D11Buffer* stage[4] = {};  // to read them back
+};
+constexpr UINT kPassBytes = 2048;
+static void FillPass(uint8_t* d, const float* eye, uint32_t first) {
+    std::memset(d, 0, kPassBytes);
+    const uint32_t one = 1;
+    const float dist = 2.0f, e[4] = {eye[0], eye[1], eye[2], 0.0f};
+    std::memcpy(d, &first, 4), std::memcpy(d + 4, &one, 4), std::memcpy(d + 8, &dist, 4);
+    std::memcpy(d + 0x10, e, 16), std::memcpy(d + 0x20, e, 16);
+}
+static bool MakeFadeRig(HWND wnd, FadeRig& r) {
+    DXGI_SWAP_CHAIN_DESC sd{};
+    sd.BufferCount = 1;
+    sd.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    sd.OutputWindow = wnd;
+    sd.SampleDesc.Count = 1;
+    sd.Windowed = TRUE;
+    sd.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
+    D3D_FEATURE_LEVEL fl;
+    if (FAILED(D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &sd,
+                                             &r.swap, &r.dev, &fl, &r.ctx)))
+        return false;
+    for (int i = 0; i < 4; ++i) {
+        D3D11_BUFFER_DESC bd{};
+        bd.ByteWidth = kPassBytes;
+        bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        bd.Usage = i == 1 ? D3D11_USAGE_DEFAULT : D3D11_USAGE_DYNAMIC;
+        bd.CPUAccessFlags = i == 1 ? 0 : D3D11_CPU_ACCESS_WRITE;
+        D3D11_BUFFER_DESC st{};
+        st.ByteWidth = kPassBytes;
+        st.Usage = D3D11_USAGE_STAGING;
+        st.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        if (FAILED(r.dev->CreateBuffer(&bd, nullptr, &r.buf[i])) || FAILED(r.dev->CreateBuffer(&st, nullptr, &r.stage[i]))) return false;
+    }
+    return true;
+}
+// One "frame": the four buffers written, then Present
+static void FadeFrame(FadeRig& r, const float* drawn) {
+    static uint8_t data[kPassBytes];
+    const float away[3] = {drawn[0], drawn[1] + 20.0f, drawn[2]};
+    for (int i = 0; i < 4; ++i) {
+        FillPass(data, i == 2 ? away : drawn, i == 3 ? 7u : 1u);
+        if (i == 1) {
+            r.ctx->UpdateSubresource(r.buf[i], 0, nullptr, data, 0, 0);
+            continue;
+        }
+        D3D11_MAPPED_SUBRESOURCE m{};
+        if (r.ctx->Map(r.buf[i], 0, D3D11_MAP_WRITE_DISCARD, 0, &m) == S_OK) {
+            std::memcpy(m.pData, data, kPassBytes);
+            r.ctx->Unmap(r.buf[i], 0);
+        }
+    }
+    r.swap->Present(0, 0);
+}
+// The fade distance (+8) the GPU got in buffer i
+static float FadeDist(FadeRig& r, int i) {
+    r.ctx->CopyResource(r.stage[i], r.buf[i]);
+    D3D11_MAPPED_SUBRESOURCE m{};
+    float v = -1.0f;
+    if (r.ctx->Map(r.stage[i], 0, D3D11_MAP_READ, 0, &m) == S_OK) {
+        std::memcpy(&v, static_cast<uint8_t*>(m.pData) + 8, 4);
+        r.ctx->Unmap(r.stage[i], 0);
+    }
+    return v;
+}
 
 int wmain(int argc, wchar_t** argv) {
     if (argc < 3) {
@@ -186,6 +406,25 @@ int wmain(int argc, wchar_t** argv) {
     // "ride": print setup (bone 37, no swap); 10 s running at 5 m/s (Forward 0.10 in front), from 12.5 s 12 m/s (a
     // galloping horse: ForwardRide, 0.40 in the test's ini)
     const bool rideTest = argc > 3 && _wcsicmp(argv[3], L"ride") == 0;
+    // "sneak" / "sneakoff": standing on the head (bone 37, 0.55 m beside the feet: a crouched head far from the hips), the
+    // body turns 90 degrees at 9 s while the view stays along +Y. SteadyTurns (sneak): the camera stays where it was.
+    // SteadyTurns=0 (sneakoff): it follows the head around the feet.
+    const bool sneakOffTest = argc > 3 && _wcsicmp(argv[3], L"sneakoff") == 0;
+    // "hang": as "sneak", but the game says the player is not on foot (state 0x04 off: hanging from a ledge): SteadyTurns
+    // does nothing, the camera follows the head around the feet (as "sneakoff")
+    const bool hangTest = argc > 3 && _wcsicmp(argv[3], L"hang") == 0;
+    const bool sneakTest = sneakOffTest || hangTest || (argc > 3 && _wcsicmp(argv[3], L"sneak") == 0);
+    // "head" (0.3.1, HideHead): the character's mesh holder (character +0x158, here the body skeleton's first object with
+    // the holder's vtable) wears a head (3 draw records), a body (1) and a helmet (2) piece, recognised by their meshes'
+    // file ids; each has one render proxy (vtable exe+0x40CBF68, whose slot 4 is a copy of the game's "drop your drawing"
+    // at exe+0xD44C10: both placed at those addresses here). In first person (from ~6.5 s) the head's and the helmet's
+    // records must keep pass 2 only (9 s; the body untouched). The records belong to the meshes: at 10 s the head's
+    // proxy is rebuilt (a new proxy, the same records, "prepared" while they were hidden: the game's inventory). At 11 s
+    // the camera goes 30 m away (a menu): every record must be back within 150 ms and the new proxy told to drop its
+    // drawing. 12.5 s back in first person: hidden again (14 s). 15 s the helmet is taken off (hidden); 16 s the camera
+    // copy stops (a menu with no camera): within 300 ms everything is back, the helmet's records too. 17 s the copy runs
+    // again: the head hidden again, the helmet (off) untouched (18.5 s).
+    const bool headTest = argc > 3 && _wcsicmp(argv[3], L"head") == 0;
     // "swim": print setup (bone 37, no swap); from 10 s the head lies 0.25 m above the feet (treading water), the
     // game's field of view 15 % narrower and its camera 5.5 m away (as diving: must not count as aiming or the predator
     // arrow); from 14 s the head 0.40 m below the feet, rising at 1.5 m/s (diving up: ForwardSwim 0.20 and UpSwim 0.08
@@ -199,8 +438,12 @@ int wmain(int argc, wchar_t** argv) {
     // mouse button is held (DialogueLookKey) and the mouse moves 200 counts down: the game must not get the movement and
     // the view turns 10 degrees down; let go at 21.78 s, a move of 100 counts right then reaches the game, and the view
     // stays turned down. "talkgame": the same with DialogueFirstPerson=0 (the game's own dialogue shots are drawn).
+    // 0.3.1: the game's own dialogue state goes on at 16.8 s (before the cut) and off at 22 s: in talkgame the view is
+    // the game's from 16.8 s (16.95 s: only the state can do that). "talkcut": talk without the game's routine (not
+    // found: another game version): the camera cut tells the dialogue, as before.
     const bool talkGameTest = argc > 3 && _wcsicmp(argv[3], L"talkgame") == 0;
-    const bool talkTest = talkGameTest || (argc > 3 && _wcsicmp(argv[3], L"talk") == 0);
+    const bool talkCutTest = argc > 3 && _wcsicmp(argv[3], L"talkcut") == 0;
+    const bool talkTest = talkGameTest || talkCutTest || (argc > 3 && _wcsicmp(argv[3], L"talk") == 0);
     const bool printTest = stepTest || freezeTest || clearTest || (argc > 3 && _wcsicmp(argv[3], L"print") == 0);  // 12 and 37 swap at 8 s
     // aimgame + from 18 to 20.6 s the game camera flies off at 12 m/s (the predator arrow), then comes back (2.6 m)
     // (0.1.1: the game zooms to 0.32 - the predator arrow's own aim view - from 16.5 to 17.5 s; only after that view is
@@ -214,9 +457,61 @@ int wmain(int argc, wchar_t** argv) {
     const bool pickTest = argc > 3 && _wcsicmp(argv[3], L"pick") == 0;
     // "nolist": UseBodyHead=1, but no bone list either way: the 12-bone skeleton search must take over (head camera OK)
     const bool noListTest = argc > 3 && _wcsicmp(argv[3], L"nolist") == 0;
+    const bool fadeTest = argc > 3 && _wcsicmp(argv[3], L"fade") == 0;
     const bool bodyTest = pickTest;  // (0.4.0's "body" mode tested the hood learning, removed in 0.1.0)
     auto alloc = [](size_t n) { return static_cast<uint8_t*>(VirtualAlloc(nullptr, n, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)); };
     g_char = alloc(0x2000), g_comp = alloc(0x1000), g_bones = alloc(0x4000), g_cam = alloc(0x1000);
+    {  // the player's game states: one set, state 0x05 on (something always on), 0x4C (dialogue) off
+        g_stateObj = alloc(0x1000);
+        uint8_t* list = alloc(0x1000);
+        uint8_t* set = list + 0x100;
+        *reinterpret_cast<uint8_t**>(list) = set;
+        *reinterpret_cast<uint64_t*>(set + 8) = 1ull << 4;
+        *reinterpret_cast<uint8_t**>(g_stateObj + 0xB00) = list;
+        *reinterpret_cast<uint32_t*>(g_stateObj + 0xB08) = 1u << 17;
+        PokeFake(64, &g_stateObj, 8);
+        g_stateObj[0x04] = hangTest ? 0 : 1;  // on foot (off: hanging from a ledge)
+        // the dialogue's lighting and three light rigs
+        g_lighting = alloc(0x1000);
+        *reinterpret_cast<uintptr_t**>(g_lighting + 0xB0) = g_litKeys;
+        uint8_t* keys = alloc(0x1000);
+        for (int k = 0; k < 3; ++k) {
+            g_rigKey[k] = keys + 0x100 * k;
+            *reinterpret_cast<uintptr_t*>(g_rigKey[k] + 0x50) = reinterpret_cast<uintptr_t>(keys + 0x800 + 0x10 * k);
+            *reinterpret_cast<uint32_t*>(g_rigKey[k] + 0x58) = 0xA11CE000u + k;
+        }
+        DWORD old = 0;
+        VirtualProtect(kFakeSync, sizeof kFakeSync, PAGE_EXECUTE_READWRITE, &old);
+        const uint64_t impl = reinterpret_cast<uint64_t>(&FakeSyncImpl);
+        std::memcpy(kFakeSync + 59, &impl, 8);
+        VirtualProtect(kFakeSync, sizeof kFakeSync, old, &old);
+        FlushInstructionCache(GetCurrentProcess(), kFakeSync, sizeof kFakeSync);
+        // the rigs' settings alive (what the game checks before placing); one rig instance with one light; two shots
+        for (int k = 0; k < 3; ++k) {
+            uint8_t* h = *reinterpret_cast<uint8_t**>(g_rigKey[k] + 0x50);
+            *reinterpret_cast<uint64_t*>(h) = 1, *reinterpret_cast<uint64_t*>(h + 8) = 0x80000000ull;
+        }
+        *reinterpret_cast<uintptr_t*>(g_rigInst + 0x18) = reinterpret_cast<uintptr_t>(g_lightList);
+        *reinterpret_cast<uint32_t*>(g_rigInst + 0x20) = 1u << 17;
+        const float npcAt[3] = {105.0f, 201.0f, 51.7f}, meAt[3] = {100.0f, 200.0f, 51.7f};
+        std::memcpy(g_frameNpc + 0x40, npcAt, 12), std::memcpy(g_frameMe + 0x40, meAt, 12);
+        VirtualProtect(kFakeRig, sizeof kFakeRig, PAGE_EXECUTE_READWRITE, &old);
+        const uint64_t rigImpl = reinterpret_cast<uint64_t>(&FakeRigImpl);
+        std::memcpy(kFakeRig + 73, &rigImpl, 8);
+        std::memset(kFakeRig + 83, 0xCC, sizeof kFakeRig - 83);
+        const auto rel = [](size_t at, const void* to) {
+            kFakeRig[at] = at == 0x124 ? 0xE8 : 0xE9;
+            const int32_t r = static_cast<int32_t>(reinterpret_cast<intptr_t>(to) - reinterpret_cast<intptr_t>(kFakeRig + at + 5));
+            std::memcpy(kFakeRig + at + 1, &r, 4);
+        };
+        rel(0x124, reinterpret_cast<const void*>(&FakePlace)), rel(0x15D, reinterpret_cast<const void*>(&FakeBright));
+        VirtualProtect(kFakeRig, sizeof kFakeRig, old, &old);
+        FlushInstructionCache(GetCurrentProcess(), kFakeRig, sizeof kFakeRig);
+        if (talkCutTest) {
+            const unsigned char trap = 0xCC;
+            PokeFake(0, &trap, 1);
+        }
+    }
     SetMatrix(reinterpret_cast<float*>(g_char + 0x20), kRoot[0], kRoot[1], kRoot[2]);
     *reinterpret_cast<uint8_t**>(g_char + 0x180) = g_comp;
     *reinterpret_cast<const uint64_t**>(g_comp) = kFakeVtable;
@@ -236,6 +531,68 @@ int wmain(int argc, wchar_t** argv) {
     *reinterpret_cast<uint8_t**>(g_char + 0x158) = bodyA;
     *reinterpret_cast<uint8_t**>(bodyA + 0x158) = bodyB;
     *reinterpret_cast<uint8_t**>(bodyB + 0x158) = bodyC;
+    struct FakePiece {
+        uint8_t *lsi = nullptr, *mesh = nullptr, *list = nullptr, *recs = nullptr;
+        int n = 0;
+    };
+    FakePiece head, body, helmet;
+    int nProxies = 0;
+    uint8_t* const exe = reinterpret_cast<uint8_t*>(GetModuleHandleW(nullptr));
+    auto newProxy = [&](uint8_t* list) {
+        uint8_t* x = alloc(0x1000);
+        *reinterpret_cast<uint8_t**>(x) = exe + 0x40CBF68;
+        *reinterpret_cast<uint8_t**>(x + 0x38) = list;
+        *reinterpret_cast<uint64_t*>(x + 0x138) = 1;  // prepared
+        g_proxies[nProxies++] = x;
+        return x;
+    };
+    if (headTest) {
+        // (reservations start on 64 KB boundaries)
+        uint8_t* vt = static_cast<uint8_t*>(VirtualAlloc(exe + 0x40C0000, 0x10000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+        uint8_t* code = static_cast<uint8_t*>(VirtualAlloc(exe + 0xD40000, 0x10000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+        if (vt != exe + 0x40C0000 || code != exe + 0xD40000) {
+            std::printf("could not place the proxy's vtable and code at the game's addresses\n");
+            return 5;
+        }
+        *reinterpret_cast<uint8_t**>(exe + 0x40CBF68 + 4 * 8) = exe + 0xD44C10;
+        // test dl, 1; je ret; mov qword ptr [rcx + 0x138], 0; ret
+        static const unsigned char kDrop[] = {0xF6, 0xC2, 0x01, 0x74, 0x0B, 0x48, 0xC7, 0x81, 0x38, 0x01, 0, 0, 0, 0, 0, 0, 0xC3};
+        std::memcpy(exe + 0xD44C10, kDrop, sizeof kDrop);
+        FlushInstructionCache(GetCurrentProcess(), code, 0x10000);
+        *reinterpret_cast<uint8_t**>(bodyA) = exe + 0x40A3048;  // the mesh holder (the plugin doesn't check it here as the skeleton's)
+        // one piece: records {material passes, flags}; record +0 -> +0x30 -> +0 -> +0xBC = the material's passes
+        auto make = [&](FakePiece& p, uint64_t meshId, std::initializer_list<std::pair<uint32_t, uint16_t>> recs, uintptr_t slot) {
+            uint8_t *asset = alloc(0x1000), *handle = alloc(0x1000);
+            p.lsi = alloc(0x1000), p.mesh = alloc(0x1000), p.list = alloc(0x1000), p.recs = alloc(0x1000);
+            *reinterpret_cast<uint8_t**>(p.lsi) = exe + 0x40A3CF8;
+            *reinterpret_cast<uint8_t**>(p.lsi + 0x90) = asset;
+            *reinterpret_cast<uint8_t**>(p.lsi + 0x98) = p.mesh;
+            *reinterpret_cast<uint8_t**>(asset + 0x28) = handle;
+            *reinterpret_cast<uint64_t*>(handle + 8) = meshId;
+            *reinterpret_cast<uint8_t**>(p.mesh) = exe + 0x40A21A8;
+            p.n = static_cast<int>(recs.size());
+            *reinterpret_cast<uint8_t**>(p.list) = p.recs;
+            *reinterpret_cast<uint32_t*>(p.list + 8) = static_cast<uint32_t>(p.n) << 17;
+            int i = 0;
+            for (const auto& [mat, flags] : recs) {
+                uint8_t *r = p.recs + i * 0x90, *a = alloc(0x1000), *b = alloc(0x1000), *c = alloc(0x1000);
+                *reinterpret_cast<uint8_t**>(r) = a, *reinterpret_cast<uint8_t**>(a + 0x30) = b, *reinterpret_cast<uint8_t**>(b) = c;
+                *reinterpret_cast<uint32_t*>(c + 0xBC) = mat;
+                uint32_t pass = mat;
+                if (flags & 0x40) pass &= ~0x10u;
+                else if (flags & 0x80) pass &= ~0x1u;
+                if (flags & 0x2000) pass |= 0x4u;
+                *reinterpret_cast<uint32_t*>(r + 0x88) = pass | (static_cast<uint32_t>(i) << 17);
+                *reinterpret_cast<uint16_t*>(r + 0x8C) = flags;
+                ++i;
+            }
+            *reinterpret_cast<uint8_t**>(p.mesh + 0x68) = newProxy(p.list) + 1;  // (bit 0: a tag)
+            *reinterpret_cast<uint8_t**>(bodyA + slot) = p.lsi;
+        };
+        make(head, 0x00000142BCF46047ull, {{0x04001, 0x2104}, {0x10, 0x0104}, {0x10, 0x2146}}, 0x1B8);  // HeadAlexios LOD0
+        make(body, 0x00000142BCF46054ull, {{0x04001, 0x2104}}, 0x1C0);                                // BodyAlexios LOD0
+        make(helmet, 0x00000181E0F91051ull, {{0x04001, 0x2104}, {0x8, 0x0104}}, 0x1C8);              // SpartanHeroHelmet
+    }
     for (int i = 0; i < 40; ++i) {
         const BoneRef e = E(bodyC, i);
         e[0] = e[1] = e[2] = 0, e[3] = 1.0f, e[4] = 0, e[5] = 0, e[6] = 0.04f * i, e[7] = 0;
@@ -278,7 +635,12 @@ int wmain(int argc, wchar_t** argv) {
     RegisterClassW(&wc);
     HWND wnd = CreateWindowW(L"HeadCamTest", L"HeadCamTest", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 50, 50, 800, 450, nullptr,
                              nullptr, wc.hInstance, nullptr);
-    (void)wnd;
+    FadeRig rig;
+    if (fadeTest && !MakeFadeRig(wnd, rig)) {
+        std::printf("no DirectX 11 device for the fade scene\n");
+        return 4;
+    }
+    bool fadeOnSeen = false, fadeOnOk = true, fadeOffSet = false, fadeOffSeen = false, fadeOffOk = true;
     if (!LoadLibraryW((dir + L"\\TrueFirstPersonCamera.asi").c_str())) {
         std::printf("could not load the plugin (%lu)\n", GetLastError());
         return 3;
@@ -287,12 +649,20 @@ int wmain(int argc, wchar_t** argv) {
     HANDLE ct = CreateThread(nullptr, 0, CameraThread, nullptr, 0, nullptr);
     const ULONGLONG t0 = GetTickCount64();
     int shown = 0;
-    bool holdEarly = false, holdSampled = false, swapped = freezeTest || clearTest || rideTest || swimTest || talkTest;  // (no swap)
+    bool holdEarly = false, holdSampled = false, swapped = freezeTest || clearTest || rideTest || swimTest || talkTest || sneakTest;  // (no swap)
     bool rideRun = false, rideRunOk = false, rideFast = false, rideFastOk = false, rideSeen = false;
+    bool sneakBefore = false, sneakBeforeOk = false, sneakTurned = false, sneakAfter = false, sneakAfterOk = false;
+    int headStep = 0, headFarPrepared = 0;
+    ULONGLONG headAt = 0, headBackMs = 0;
+    bool helmetOn = true, headHidOk = false, headFarOk = false, headHid2Ok = false, headQuietOk = false, headHid3Ok = false;
+    uint8_t* headProxy2 = nullptr;
     bool swimSurf = false, swimSurfOk = false, swimDive = false, swimDiveOk = false, swimLand = false, swimLandOk = false;
     float swimSet = 1.70f;  // the head's height above the feet as set now
     bool swimDown = false, swimDownChecked = false, swimDownOk = false;
     int talkStep = 0;  // the dialogue's steps done
+    bool talkNativeOk = talkCutTest, talkStateOn = false, talkStateOff = false;
+    int lightStep = 0;
+    bool lightPcOk = false, lightNpc2Ok = false, lightEndOk = false, rigPcOk = false, rigEndOk = false;
     float talkFov0 = 0;  // the drawn field of view before the dialogue
     bool talkHeadOk = false, talkTurnOk = false, talkShotOk = false, talkEndOk = false;
     bool lookKeptOk = false, lookTurnOk = false, lookFreeOk = false, lookStayOk = false;
@@ -314,6 +684,28 @@ int wmain(int argc, wchar_t** argv) {
     bool zoomOk = false, holdOk = false, printOk = true, printSeen = false, moved = false;
     bool ok = false, aimOk = false, aimGameOk = false, bodyOk = true, bodySeen = false, rebuilt = false, renumbered = false;
     while (GetTickCount64() - t0 < static_cast<ULONGLONG>(seconds) * 1000) {
+        if (fadeTest) {
+            const ULONGLONG ms = GetTickCount64() - t0;
+            FadeFrame(rig, reinterpret_cast<float*>(g_cam + 0x90));
+            if (ms >= 9000 && ms < 11500) {
+                const float a = FadeDist(rig, 0), b = FadeDist(rig, 1), c = FadeDist(rig, 2), d = FadeDist(rig, 3);
+                if (!fadeOnSeen) std::printf("t=%.1fs fade distances: Map %.3f, UpdateSubresource %.3f, another eye %.3f, not "
+                                             "PassParams %.3f (want 0, 0, 2, 2)\n", ms / 1000.0, a, b, c, d);
+                fadeOnSeen = true;
+                if (!(a == 0.0f && b == 0.0f && c == 2.0f && d == 2.0f)) fadeOnOk = false;
+            }
+            if (ms >= 12000 && !fadeOffSet && seconds < 30) {  // (a run of 30 s or more keeps it on: the plugin's 30 s stats line)
+                fadeOffSet = true;
+                WritePrivateProfileStringW(L"HeadCam", L"NoSceneryFade", L"0", (dir + L"\\TrueFirstPersonCamera.ini").c_str());
+                std::printf("t=12s NoSceneryFade=0 written to the ini\n");
+            }
+            if (fadeOffSet && ms >= 14000 && ms < 16000) {
+                const float a = FadeDist(rig, 0);
+                if (!fadeOffSeen) std::printf("t=%.1fs fade distance by Map %.3f (want 2: the game's own)\n", ms / 1000.0, a);
+                fadeOffSeen = true;
+                if (a != 2.0f) fadeOffOk = false;
+            }
+        }
         if (bodyTest && !rebuilt && GetTickCount64() - t0 >= 18000) {
             rebuilt = true;
             for (int i = 0; i < kBones; ++i) SetMatrix(reinterpret_cast<float*>(g_bones + i * 64), 0, 0, 0);
@@ -449,6 +841,105 @@ int wmain(int argc, wchar_t** argv) {
                 std::printf("t=8s standing: drawn camera %.3f %.3f %.3f (on bone 37: 100.550 200.100 51.700)\n", d[0], d[1], d[2]);
             }
         }
+        if (headTest) {
+            const ULONGLONG ms = GetTickCount64() - t0;
+            auto ps = [](const FakePiece& p, int i) { return *reinterpret_cast<uint32_t*>(p.recs + i * 0x90 + 0x88) & 0x1FFFFu; };
+            auto all = [&] {
+                char b[160];
+                std::snprintf(b, sizeof b, "head %05X %05X %05X, helmet %05X %05X, body %05X", ps(head, 0), ps(head, 1),
+                              ps(head, 2), ps(helmet, 0), ps(helmet, 1), ps(body, 0));
+                return std::string(b);
+            };
+            const bool helmetFull = ps(helmet, 0) == 0x04005 && ps(helmet, 1) == 0x8;
+            const bool hidden = ps(head, 0) == 0x4 && ps(head, 1) == 0 && ps(head, 2) == 0x4 && ps(body, 0) == 0x04005 &&
+                                (helmetOn ? ps(helmet, 0) == 0x4 && ps(helmet, 1) == 0 : helmetFull);
+            const bool shown = ps(head, 0) == 0x04005 && ps(head, 1) == 0x10 && ps(head, 2) == 0x4 && ps(body, 0) == 0x04005 && helmetFull;
+            if (headStep == 0 && ms >= 9000) {
+                headStep = 1;
+                headHidOk = hidden && g_prepared[0] >= 1;
+                std::printf("t=9s first person: %s (want head 00004 00000 00004, helmet 00004 00000, body 04005), the head's "
+                            "proxy redrew %d time(s) (want 1 or more)\n", all().c_str(), g_prepared[0]);
+            } else if (headStep == 1 && ms >= 10000) {
+                headStep = 2;
+                headProxy2 = newProxy(head.list);
+                *reinterpret_cast<uint8_t**>(head.mesh + 0x68) = headProxy2 + 1;
+                std::printf("t=10s the head's proxy rebuilt (a new proxy on the same records, drawn while they were hidden)\n");
+            } else if (headStep == 2 && ms >= 11000) {
+                headStep = 3, headAt = ms, headBackMs = 0, headFarPrepared = g_prepared[nProxies - 1];
+                g_farY = 30.0f;
+                std::printf("t=11s the camera goes 30 m away (a menu)\n");
+            } else if (headStep == 3) {
+                if (!headBackMs && shown) headBackMs = ms - headAt;
+                if (ms >= 12000) {
+                    headStep = 4;
+                    const int redrew = g_prepared[nProxies - 1] - headFarPrepared;
+                    headFarOk = headBackMs && headBackMs <= 150 && redrew >= 1;
+                    std::printf("t=12s %s: given back after %llu ms (want 150 or less; 0 = never), the rebuilt proxy redrew %d "
+                                "time(s) since (want 1 or more)\n", all().c_str(), headBackMs, redrew);
+                }
+            } else if (headStep == 4 && ms >= 12500) {
+                headStep = 5;
+                g_farY = 0.0f;
+                cam[0x60 / 4] = kRoot[0], cam[0x64 / 4] = kRoot[1] - 3.0f, cam[0x68 / 4] = kRoot[2] + 1.6f;
+                std::printf("t=12.5s the camera back in first person\n");
+            } else if (headStep == 5 && ms >= 14000) {
+                headStep = 6;
+                headHid2Ok = hidden;
+                std::printf("t=14s %s (want hidden again)\n", all().c_str());
+            } else if (headStep == 6 && ms >= 15000) {
+                headStep = 7;
+                helmetOn = false;
+                *reinterpret_cast<uint8_t**>(bodyA + 0x1C8) = nullptr;
+                std::printf("t=15s the helmet taken off while hidden: %s\n", all().c_str());
+            } else if (headStep == 7 && ms >= 16000) {
+                headStep = 8, headAt = ms, headBackMs = 0;
+                g_pauseCam = true;
+                std::printf("t=16s the camera copy stops (a menu with no camera of its own)\n");
+            } else if (headStep == 8) {
+                if (!headBackMs && shown) headBackMs = ms - headAt;
+                if (ms >= 16800) {
+                    headStep = 9;
+                    headQuietOk = headBackMs && headBackMs <= 300;
+                    std::printf("t=16.8s %s: given back after %llu ms (want 300 or less, the helmet's records too; 0 = never)\n",
+                                all().c_str(), headBackMs);
+                }
+            } else if (headStep == 9 && ms >= 17000) {
+                headStep = 10;
+                g_pauseCam = false;
+                std::printf("t=17s the camera copy runs again\n");
+            } else if (headStep == 10 && ms >= 18500) {
+                headStep = 11;
+                headHid3Ok = hidden;
+                std::printf("t=18.5s %s (want the head hidden, the helmet - taken off - untouched: 04005 00008)\n", all().c_str());
+            }
+        }
+        if (sneakTest) {
+            const ULONGLONG ms = GetTickCount64() - t0;
+            const float* d = reinterpret_cast<float*>(g_cam + 0x90);
+            if (!sneakBefore && ms >= 8000) {
+                sneakBefore = true;
+                sneakBeforeOk = std::fabs(d[0] - 100.55f) < 0.01f && std::fabs(d[1] - 200.10f) < 0.01f && std::fabs(d[2] - 51.70f) < 0.01f;
+                std::printf("t=8s the body facing the view: drawn camera %.3f %.3f %.3f (on the head: 100.550 200.100 51.700)\n",
+                            d[0], d[1], d[2]);
+            }
+            if (!sneakTurned && ms >= 9000) {  // the body turns 90 degrees left (its front +Y -> -X), the view stays
+                sneakTurned = true;
+                float* m = reinterpret_cast<float*>(g_char + 0x20);
+                m[0] = 0, m[1] = 1.0f, m[4] = -1.0f, m[5] = 0;
+                std::printf("t=9s the body turned 90 degrees, the view not\n");
+            }
+            if (!sneakAfter && ms >= 11000) {
+                sneakAfter = true;
+                // SteadyTurns: where it was. Off: the head turned around the feet (100, 200.55) + Forward 0.10 along +Y.
+                const bool follows = sneakOffTest || hangTest;
+                const float wx = follows ? 100.0f : 100.55f, wy = follows ? 200.65f : 200.10f;
+                sneakAfterOk = std::fabs(d[0] - wx) < 0.01f && std::fabs(d[1] - wy) < 0.01f && std::fabs(d[2] - 51.70f) < 0.01f;
+                std::printf("t=11s drawn camera %.3f %.3f %.3f (%s: %.3f %.3f 51.700)\n", d[0], d[1], d[2],
+                            sneakOffTest ? "SteadyTurns off, following the head"
+                            : hangTest   ? "not on foot, following the head"
+                                         : "SteadyTurns, where it was", wx, wy);
+            }
+        }
         if (swimTest) {
             const ULONGLONG ms = GetTickCount64() - t0;
             const float want = ms >= 18000 ? 1.70f : ms >= 14000 ? -0.40f : ms >= 10000 ? 0.25f : 1.70f;
@@ -532,6 +1023,58 @@ int wmain(int argc, wchar_t** argv) {
                 const float x = e[0], y = e[1], z = e[2], w = e[3];
                 e[0] = rw * x - rz * y, e[1] = rw * y + rz * x, e[2] = rw * z + rz * w, e[3] = rw * w - rz * z;
             };
+            if (!talkCutTest && !talkStateOn && ms >= 16800) {
+                talkStateOn = true;
+                SetTalkState(true);
+                std::printf("t=16.8s the game's dialogue state goes on (the camera has not cut yet)\n");
+            }
+            if (!talkCutTest && talkStateOn && talkStep == 1 && !talkNativeOk && ms >= 16950) {
+                talkNativeOk = talkGameTest ? std::fabs(d[0] - cam[0x60 / 4]) < 0.01f && std::fabs(d[1] - cam[0x64 / 4]) < 0.01f &&
+                                                  std::fabs(d[2] - cam[0x68 / 4]) < 0.01f && std::fabs(dfov - cam[0x80 / 4]) < 0.01f
+                                            : std::fabs(d[0] - 100.55f) < 0.01f && std::fabs(d[1] - 200.10f) < 0.01f;
+                std::printf("t=16.95s drawn camera %.3f %.3f %.3f, field of view %.3f (%s)\n", d[0], d[1], d[2], dfov,
+                            talkGameTest ? "the game's own, before any cut: by the game's state" : "on the head");
+            }
+            if (!talkCutTest && talkStateOn && !talkStateOff && talkStep == 8) {
+                talkStateOff = true;
+                SetTalkState(false);
+                std::printf("t=22s the game's dialogue state goes off\n");
+            }
+            // The speaker light: an NPC speaks (rig 0), then the player (no rig), then another NPC (rig 1), then the end
+            if (lightStep == 0 && ms >= 17500) {
+                lightStep = 1;
+                GameSyncsLights({0});
+                GameUpdatesRig(true, true);
+                std::printf("t=17.5s an NPC speaks: the game lights its rig (lit %d)\n", LitCount());
+            }
+            if (lightStep == 1 && ms >= 19500) {
+                lightStep = 2;
+                GameSyncsLights({});
+                GameUpdatesRig(false, false), GameUpdatesRig(false, false);  // (two frames)
+                rigPcOk = talkGameTest ? g_light.target == 0 : g_light.target > 0.79f && LightAtNpc();
+                std::printf("t=19.5s the game puts the NPC's light out (the player's shot): its brightness %.1f at %.0f %.0f (%s)\n",
+                            g_light.target, g_light.pos[0], g_light.pos[1],
+                            talkGameTest ? "the game's way: 0" : "first person: 0.8 at the NPC, 105 201");
+                lightPcOk = talkGameTest ? LitCount() == 0 && g_tornDown == 1 : LitCount() == 1 && g_tornDown == 0;
+                std::printf("t=19.5s the player speaks: the game wants no rig; lit %d, torn down %d (%s)\n", LitCount(), g_tornDown,
+                            talkGameTest ? "the game's way: 0, 1" : "first person: the NPC's light stays: 1, 0");
+            }
+            if (lightStep == 2 && ms >= 20000) {
+                lightStep = 3;
+                GameSyncsLights({1});
+                lightNpc2Ok = talkGameTest ? LitCount() == 1 && g_tornDown == 1 : LitCount() == 2 && g_tornDown == 0;
+                std::printf("t=20s another NPC speaks: lit %d, torn down %d (%s)\n", LitCount(), g_tornDown,
+                            talkGameTest ? "1, 1" : "both NPCs lit: 2, 0");
+            }
+            if (lightStep == 3 && ms >= 22300) {
+                lightStep = 4;
+                GameSyncsLights({});
+                lightEndOk = LitCount() == 0;
+                GameUpdatesRig(false, false);
+                rigEndOk = g_light.target == 0;
+                std::printf("t=22.3s the rig's brightness after the dialogue %.1f (0)\n", g_light.target);
+                std::printf("t=22.3s the dialogue is over: the game wants no rig; lit %d (0)\n", LitCount());
+            }
             if (talkStep == 0 && ms >= 16500) {
                 talkStep = 1, talkFov0 = dfov;
                 std::printf("t=16.5s before the dialogue: drawn camera %.3f %.3f %.3f, field of view %.3f\n", d[0], d[1], d[2], dfov);
@@ -734,9 +1277,11 @@ int wmain(int argc, wchar_t** argv) {
     g_run = false;
     WaitForSingleObject(ct, 1000);
     // (the full-body scenes sit on the body's head spot, not on the 12-bone skeleton's: that check is not theirs)
-    if (!(printTest || rideTest || swimTest || talkTest || pickTest)) std::printf("head camera %s\n", ok ? "OK" : "FAIL");
+    if (!(printTest || rideTest || swimTest || talkTest || pickTest || sneakTest)) std::printf("head camera %s\n", ok ? "OK" : "FAIL");
     if (aimTest) std::printf("aim line %s\n", aimOk ? "OK" : "FAIL");
-    if (aimGameTest && !arrowTest && !airKillTest) std::printf("game camera on the head while aiming %s\n", aimGameOk ? "OK" : "FAIL");
+    if (aimGameTest && !arrowTest && !airKillTest) {
+        std::printf("game camera on the head while aiming %s\n", aimGameOk ? "OK" : "FAIL");
+    }
     if (zoomTest) std::printf("half the zoom %s\n", zoomOk ? "OK" : "FAIL");
     ok = ok && (!zoomTest || zoomOk);
     if (holdTest) std::printf("held a moment, then on the head %s\n", holdEarly && holdOk ? "OK" : "FAIL");
@@ -774,13 +1319,38 @@ int wmain(int argc, wchar_t** argv) {
         ok = swimSurfOk && swimDiveOk && swimDownOk && swimLandOk;
     }
     if (talkTest) {
+        Sleep(300);  // (the worker's log lines)
+        const std::wstring logPath = dir + L"\\TrueFirstPersonCamera.log";
+        const bool logOk = talkCutTest ? LogHas(logPath, "the game's camera cut to a") && !LogHas(logPath, "the game says the player")
+                                       : LogHas(logPath, "the game says the player is in a dialogue") &&
+                                             LogHas(logPath, "(the game's state 0x4C off)") &&
+                                             LogHas(logPath, "game states: on 0x4C (in a dialogue)");
+        std::printf("dialogue told by %s: before the cut %s, the log %s\n",
+                    talkCutTest ? "the camera cut (the game's routine hidden)" : "the game's own state", talkNativeOk ? "OK" : "FAIL",
+                    logOk ? "OK" : "FAIL");
+        std::printf("the speaker light: the player speaking %s, another NPC %s, after the dialogue %s; the rig put back on %s, "
+                    "out after %s\n", lightPcOk ? "OK" : "FAIL", lightNpc2Ok ? "OK" : "FAIL", lightEndOk ? "OK" : "FAIL",
+                    rigPcOk ? "OK" : "FAIL", rigEndOk ? "OK" : "FAIL");
         std::printf("dialogue (%s): in it %s, the head turning %s, another shot %s, after it %s\n",
                     talkGameTest ? "the game's camera" : "first person", talkHeadOk ? "OK" : "FAIL", talkTurnOk ? "OK" : "FAIL",
                     talkShotOk ? "OK" : "FAIL", talkEndOk ? "OK" : "FAIL");
         std::printf("dialogue, the mouse: %s %s, the view turned %s, let go: the game gets it %s, the view stays %s\n",
                     talkGameTest ? "held: the game gets it" : "held: kept from the game", lookKeptOk ? "OK" : "FAIL",
                     lookTurnOk ? "OK" : "FAIL", lookFreeOk ? "OK" : "FAIL", lookStayOk ? "OK" : "FAIL");
-        ok = talkHeadOk && talkTurnOk && talkShotOk && talkEndOk && lookKeptOk && lookTurnOk && lookFreeOk && lookStayOk;
+        ok = talkHeadOk && talkTurnOk && talkShotOk && talkEndOk && lookKeptOk && lookTurnOk && lookFreeOk && lookStayOk &&
+             talkNativeOk && logOk && lightPcOk && lightNpc2Ok && lightEndOk && rigPcOk && rigEndOk;
+    }
+    if (headTest) {
+        std::printf("head hidden, shadow kept: in first person %s, given back at once in a menu (the rebuilt proxy too) %s, "
+                    "hidden again %s, given back when the camera stops (a piece taken off too) %s, hidden again %s\n",
+                    headHidOk ? "OK" : "FAIL", headFarOk ? "OK" : "FAIL", headHid2Ok ? "OK" : "FAIL", headQuietOk ? "OK" : "FAIL",
+                    headHid3Ok ? "OK" : "FAIL");
+        ok = ok && headHidOk && headFarOk && headHid2Ok && headQuietOk && headHid3Ok;
+    }
+    if (sneakTest) {
+        std::printf("the body turning under a still view (%s): on the head before %s, after the turn %s\n",
+                    sneakOffTest ? "SteadyTurns off" : "SteadyTurns", sneakBeforeOk ? "OK" : "FAIL", sneakAfterOk ? "OK" : "FAIL");
+        ok = sneakBeforeOk && sneakAfterOk;
     }
     if (rideTest) {
         std::printf("riding: on the head %s, running keeps Forward %s, galloping uses ForwardRide %s\n", rideSeen ? "OK" : "FAIL",
@@ -796,6 +1366,12 @@ int wmain(int argc, wchar_t** argv) {
         std::printf("aiming camera kept clear of the body (2 m back) %s\n", clearCamOk && clearCamSeen ? "OK" : "FAIL");
         std::printf("after aiming the camera does not stay behind the head %s\n", fwdOk ? "OK" : "FAIL");
         ok = ok && clearCamOk && clearCamSeen && fwdOk;
+    }
+    if (fadeTest) {
+        std::printf("scenery fade: set to 0 in the first-person PassParams only (Map and UpdateSubresource) %s, the game's "
+                    "own again with NoSceneryFade=0 %s\n", fadeOnSeen && fadeOnOk ? "OK" : "FAIL",
+                    seconds >= 30 ? "(not tested: a long run)" : fadeOffSeen && fadeOffOk ? "OK" : "FAIL");
+        ok = ok && fadeOnSeen && fadeOnOk && (seconds >= 30 || (fadeOffSeen && fadeOffOk));
     }
     if (bodyTest) std::printf("%s %s\n", pickTest ? "picked body bone" : "body head spot after the rebuild",
                               bodyOk && bodySeen ? "OK" : "FAIL");

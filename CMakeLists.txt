@@ -19,7 +19,11 @@ add_library(TrueFirstPersonCamera SHARED
     src/main.cpp
     src/character.cpp
     src/camhook.cpp
-    src/bones.cpp)
+    src/bones.cpp
+    src/nearfade.cpp
+    src/headhide.cpp
+    src/gamestates.cpp
+    src/dialoguelight.cpp)
 aco_kit_use(TrueFirstPersonCamera log sigscan startup overlay gamesettings input)
 target_compile_definitions(TrueFirstPersonCamera PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS)
 target_compile_options(TrueFirstPersonCamera PRIVATE /W4 /utf-8)
@@ -28,3 +32,4 @@ set_target_properties(TrueFirstPersonCamera PROPERTIES SUFFIX ".asi")
 # Stand-in test (no game needed): test/testhost.cpp loads the .asi with a fake character, skeleton and camera.
 add_executable(HeadCamTest test/testhost.cpp)
 target_compile_definitions(HeadCamTest PRIVATE UNICODE _UNICODE)
+target_link_libraries(HeadCamTest PRIVATE d3d11 dxgi)  # the "fade" scene's device

@@ -26,12 +26,16 @@
 #include "camhook.h"
 #include "common.h"
 #include "gamesettings.h"
+#include "dialoguelight.h"
+#include "gamestates.h"
+#include "headhide.h"
 #include "log.h"
 #include "input.h"
+#include "nearfade.h"
 #include "overlay.h"
 #include "startup.h"
 
-#define HEADCAM_VERSION "0.2.0"
+#define HEADCAM_VERSION "0.3.1"
 
 namespace {
 
@@ -84,6 +88,17 @@ constexpr uint32_t kHeadId = 0x07C159A2;  // CRC32("Head")
 // The camera's spot on the head: this far from the head joint, in the head bone's own frame (+X = up through the
 // head). The spot every release was tuned on: 0.1.x read a head-top bone fixed there (Kassandra, 4 poses, to the mm).
 constexpr float kHeadTopX = 0.139f, kHeadTopY = 0.0f, kHeadTopZ = 0.0f;
+// SteadyTurns (0.3.1, the user's report: sneaking, the camera "orbits around a point" when changing direction): the
+// game turns the whole body around the hips to face where you walk, and crouched the head is ~35 cm in front of the
+// hips, so a change of direction swung the camera along that arc while the view stayed. With SteadyTurns the head's
+// offset from the feet (level part) is turned by the angle between the body's front and the view, so the camera stays
+// in front of the body along the view; with the body facing the view (running, aiming) nothing changes. The view's
+// level part must be at least this long to give its direction (looking straight up / down: the last one is kept).
+constexpr float kSteadyMinView = 0.2f;
+// ...and only on foot on the ground, as the game itself says (its state 0x04, gamestates::kOnFoot): hanging from a
+// ledge (test 13) the head is far from the hips toward the wall, and turning the view swung the camera around the hips
+// into the ledge. Off foot the camera follows the head; the change is blended over this long (no jump on a grab).
+constexpr float kSteadyBlendS = 0.25f;
 // Swimming and diving (2026-12-05 game test of 0.1.0): swimming, the head lies 0.30 m above the feet, diving lower,
 // and the 0.3 m minimum sent the camera to a stand-in skeleton's highest bone (above the swimmer, or under water). A
 // head (found by the game's bone list) may be as low as kBodyLowZ. A head under kSwimZ = in the water:
@@ -183,7 +198,7 @@ constexpr ULONGLONG kIniPollMs = 500;
 constexpr ULONGLONG kStatsMs = 30000;
 constexpr float kInfoX = 12.0f, kInfoY = 12.0f, kInfoSize = 16.0f;  // info box (pixels at 1080 lines)
 constexpr ImU32 kInfoBack = IM_COL32(0, 0, 0, 160), kInfoText = IM_COL32(235, 225, 200, 255);
-constexpr int kIniVersion = 10;
+constexpr int kIniVersion = 14;
 
 struct Settings {
     int toggleKey = VK_F3, nextKey = VK_PRIOR, prevKey = VK_NEXT;
@@ -194,6 +209,11 @@ struct Settings {
     uint32_t boneId = 0;  // a bone picked by hand (PageUp / PageDown), by its bone ID; 0 = the head
     float aimBack = 1.0f, aimSmooth = 0.7f, aimZoom = 0.0f, zoomSmooth = 0.0f;
     bool aimHold = true, noFade = true, dialogueFirst = false;
+    bool noSceneryFade = true;  // scenery near the camera stays solid (nearfade.cpp)
+    bool hideHead = true;       // head, hair and headgear not drawn in first person, shadow kept (headhide.cpp)
+    bool steadyTurns = true;    // changing direction (sneaking) doesn't swing the camera around the hips (kSteadyMinView)
+    int steadyKey = 0;          // [Test] SteadyTurnsKey: switches SteadyTurns on / off (game test only)
+    int headPasses = 0;         // [Test] HeadPasses: the pass bits taken from the head pieces (0 = all but the shadow)
     float fovScale = 1.45f, stepSmooth = 0.10f, arrowSide = 0.0f, arrowUp = 0.0f;
     float aimTurn = 0.0f;
     bool dialogueLook = true;
@@ -205,7 +225,7 @@ const wchar_t kDefaultIni[] =
     L"; (and this file, TrueFirstPersonCamera.log and ModMenu\\True First Person Camera.ini).\r\n"
     L"; Changes here work at once while the game runs (or use the ACO Mod Menu: End).\r\n"
     L"[HeadCam]\r\n"
-    L"IniVersion=10\r\n"
+    L"IniVersion=14\r\n"
     L"; Key that switches the first-person camera on and off.\r\n"
     L"ToggleKey=F3\r\n"
     L"; 1 = the first-person camera is on from the start.\r\n"
@@ -214,11 +234,11 @@ const wchar_t kDefaultIni[] =
     L"; setting (FOVScale in Documents\\Assassin's Creed Odyssey\\ACOdyssey.ini, whose slider stops at 115 %).\r\n"
     L"FovScale=1.45\r\n"
     L"; Metres the camera sits in front of the head (along the view): Forward when running, ForwardSlow when\r\n"
-    L"; standing, walking or climbing (closer, so walls in front of the face don't fade), ForwardRide when moving\r\n"
-    L"; faster than anyone runs (a galloping horse: the head leans into the view), blended in between.\r\n"
-    L"Forward=0.10\r\n"
-    L"ForwardSlow=0.08\r\n"
-    L"ForwardRide=0.29\r\n"
+    L"; standing, walking or climbing, ForwardRide when moving faster than anyone runs (a galloping horse), blended\r\n"
+    L"; in between. With HideHead on your head isn't drawn, so 0 is right at the head.\r\n"
+    L"Forward=0.00\r\n"
+    L"ForwardSlow=0.00\r\n"
+    L"ForwardRide=0.05\r\n"
     L"; Metres above the head, and to the right of it (negative = left).\r\n"
     L"Up=0.00\r\n"
     L"Side=0.00\r\n"
@@ -226,7 +246,7 @@ const wchar_t kDefaultIni[] =
     L"; UpSwim metres higher (the camera dipped under the water while swimming, and the top of the head showed\r\n"
     L"; swimming up). Treading water uses ForwardSlow and no UpSwim; looking down, UpSwim goes (to see under water\r\n"
     L"; without the top of the head in view).\r\n"
-    L"ForwardSwim=0.10\r\n"
+    L"ForwardSwim=0.05\r\n"
     L"UpSwim=0.25\r\n"
     L"; Seconds over which the camera's height follows the head on steps and stairs (the head bobs a few cm at every\r\n"
     L"; step; the game's own camera smooths that out too). 0 = off.\r\n"
@@ -234,8 +254,17 @@ const wchar_t kDefaultIni[] =
     L"; 1 = the game never fades the player out when its own camera comes close (walls, crouched aiming): the body\r\n"
     L"; stays drawn and its skeleton keeps moving (a faded-out player's skeleton stops: the camera got stuck).\r\n"
     L"NoFade=1\r\n"
-    L"; Experimental. 1 = dialogues stay in first person: you look where your character looks, level (the game's\r\n"
-    L"; dialogue shots are recognised by their cuts to a narrow lens; story scenes that zoom in without a cut are not).\r\n"
+    L"; 1 = scenery close to the camera (statues, columns, stall roofs, tent cloth...) stays solid in first person.\r\n"
+    L"; 0 = the game's own fade: anything within about 2 m of the camera turns see-through (dithered).\r\n"
+    L"NoSceneryFade=1\r\n"
+    L"; 1 = your head, hair, eyes, beard and headgear are not drawn in first person (so they never clip into the\r\n"
+    L"; view), but they still cast their shadow. 0 = they are drawn, as without the mod.\r\n"
+    L"HideHead=1\r\n"
+    L"; 1 = changing direction (most of all sneaking, where your head is far in front of your hips) doesn't swing the\r\n"
+    L"; camera around: it stays in front of your body along where you look. 0 = it follows the head exactly.\r\n"
+    L"SteadyTurns=1\r\n"
+    L"; Experimental. 1 = dialogues stay in first person: you look where your character looks, level (the game itself\r\n"
+    L"; says when you are in a dialogue).\r\n"
     L"; 0 = the game's own dialogue camera, as without the mod.\r\n"
     L"DialogueFirstPerson=0\r\n"
     L"; 1 = in a dialogue in first person, hold DialogueLookKey to look around with the mouse (the game's cursor for\r\n"
@@ -352,12 +381,13 @@ void WriteDefaultIni() {
 // 1) not: NextSkeletonKey (Home = ReShade's key), Bone= (broke later skeletons), Forward 0.10. From 0.1.1 (version 9)
 // not: BodyHeadBone / BodyHeadLayout / BodyHeadOffset / BodyHeadPrint (the learnt head bone: the game's bone list finds
 // it now, and those numbers were read half a bone off). The old file is copied to .bak-<version> first.
+int s_newDefaults = 0;  // MigrateIni: values that were the old defaults, moved to the new ones (the log)
 void MigrateIni(int from) {
     static const wchar_t* const kKeep[] = {L"ToggleKey", L"NextBoneKey", L"PrevBoneKey",
                                            L"Forward", L"ForwardSlow", L"ForwardRide", L"ForwardSwim", L"UpSwim", L"Up", L"Side", L"FollowHead", L"Lead",
                                            L"AimShift", L"AimDistance", L"PreferBones", L"ShowInfo", L"StartOn",
                                            L"AimGameCamera", L"UseBodyHead", L"AimBack", L"AimSmooth", L"AimZoom",
-                                           L"ZoomSmooth", L"AimHold", L"NoFade", L"FovScale", L"StepSmooth", L"ArrowSide", L"ArrowUp",
+                                           L"ZoomSmooth", L"AimHold", L"NoFade", L"NoSceneryFade", L"HideHead", L"SteadyTurns", L"FovScale", L"StepSmooth", L"ArrowSide", L"ArrowUp",
                                            L"AimTurnSmooth", L"DialogueFirstPerson", L"DialogueMouseLook", L"DialogueLookKey",
                                            L"BoneId"};
     std::vector<std::pair<std::wstring, std::wstring>> vals;
@@ -366,21 +396,38 @@ void MigrateIni(int from) {
         if (from < 6 && !wcscmp(k, L"ShowInfo")) continue;  // the info box is a debug option now: off
         if (from < 4 && !wcscmp(k, L"AimShift")) continue;  // 0.3.0's slide (1) moved the camera off the head: now 0
         const std::wstring v = IniStr(k, L"\x01");
+        if (from < 12 && v != L"\x01") {  // 0.3.1: the head is hidden, so the forward offsets came down (still the old
+            static const struct {             // default = take the new one)
+                const wchar_t* key;
+                float was;
+            } kOld[] = {{L"Forward", 0.10f}, {L"ForwardSlow", 0.08f}, {L"ForwardRide", 0.29f}, {L"ForwardSwim", 0.10f}};
+            bool old = false;
+            for (const auto& o : kOld)
+                old = old || (!wcscmp(k, o.key) && std::fabs(static_cast<float>(_wtof(v.c_str())) - o.was) < 0.0005f);
+            if (old) {
+                ++s_newDefaults;
+                continue;
+            }
+        }
         if (v != L"\x01") vals.emplace_back(k, v);
     }
     const wchar_t* bak = from < 2 ? L".bak-0.1.0" : from < 3 ? L".bak-0.2.0" : from < 4 ? L".bak-0.3.0" : from < 5 ? L".bak-0.8.0"
                                                                                                          : from < 6 ? L".bak-0.8.3"
                                                                                                                     : from < 7 ? L".bak-0.1.0"
                                                                                                                     : from < 8 ? L".bak-0.1.0-v7"
-                                                                                                                    : from < 9 ? L".bak-0.1.0-v8" : L".bak-0.1.1";
+                                                                                                                    : from < 9 ? L".bak-0.1.0-v8"
+                                                                                                                    : from < 10 ? L".bak-0.1.1"
+                                                                                                                    : from < 11 ? L".bak-0.2.0"
+                                                                                                                    : from < 12 ? L".bak-0.3.0" : L".bak-0.3.1-test";
     CopyFileW(g_ini.c_str(), (g_ini + bak).c_str(), FALSE);
     std::vector<wchar_t> test(32768, 0);
     const DWORD testLen = GetPrivateProfileSectionW(L"Test", test.data(), static_cast<DWORD>(test.size()), g_ini.c_str());
     WriteDefaultIni();
     for (const auto& kv : vals) WritePrivateProfileStringW(L"HeadCam", kv.first.c_str(), kv.second.c_str(), g_ini.c_str());
     if (testLen > 0) WritePrivateProfileSectionW(L"Test", test.data(), g_ini.c_str());
-    LOG("settings: updated the ini from version %d (copy kept as TrueFirstPersonCamera.ini%ls); your values kept%s%s%s%s",
-        from, bak, from < 2 ? " except Forward" : "", from < 4 ? "; AimShift back to its default" : "",
+    LOG("settings: updated the ini from version %d (copy kept as TrueFirstPersonCamera.ini%ls); your values kept%s%s%s%s%s",
+        from, bak, s_newDefaults ? "; the forward offsets still at their old defaults moved to the new ones (0.3.1: the head is hidden)" : "",
+        from < 2 ? " except Forward" : "", from < 4 ? "; AimShift back to its default" : "",
         from < 6 ? "; the info box (ShowInfo) off: a debug option now" : "",
         from < 10 ? "; the learnt head bone dropped (BodyHeadBone, BodyHeadPrint...): the game's bone list finds the head now" : "");
 }
@@ -404,10 +451,10 @@ void LoadSettings(bool startup) {
     s.toggleKey = ParseKey(IniStr(L"ToggleKey", L"F3"), VK_F3);
     s.nextKey = ParseKey(IniStr(L"NextBoneKey", L"PageUp"), VK_PRIOR);
     s.prevKey = ParseKey(IniStr(L"PrevBoneKey", L"PageDown"), VK_NEXT);
-    s.forward = IniFloat(L"Forward", 0.10f, -1.0f, 1.0f);
-    s.forwardSlow = IniFloat(L"ForwardSlow", 0.08f, -1.0f, 1.0f);
-    s.forwardRide = IniFloat(L"ForwardRide", 0.29f, -1.0f, 1.0f);
-    s.forwardSwim = IniFloat(L"ForwardSwim", 0.10f, -1.0f, 1.0f);
+    s.forward = IniFloat(L"Forward", 0.0f, -1.0f, 1.0f);
+    s.forwardSlow = IniFloat(L"ForwardSlow", 0.0f, -1.0f, 1.0f);
+    s.forwardRide = IniFloat(L"ForwardRide", 0.05f, -1.0f, 1.0f);
+    s.forwardSwim = IniFloat(L"ForwardSwim", 0.05f, -1.0f, 1.0f);
     s.upSwim = IniFloat(L"UpSwim", 0.25f, -1.0f, 1.0f);
     s.up = IniFloat(L"Up", 0.0f, -1.0f, 1.0f);
     s.side = IniFloat(L"Side", 0.0f, -1.0f, 1.0f);
@@ -419,6 +466,15 @@ void LoadSettings(bool startup) {
     s.zoomSmooth = IniFloat(L"ZoomSmooth", 0.0f, 0.0f, 1.0f);
     s.aimHold = _wtoi(IniStr(L"AimHold", L"1").c_str()) != 0;
     s.noFade = _wtoi(IniStr(L"NoFade", L"1").c_str()) != 0;
+    s.noSceneryFade = _wtoi(IniStr(L"NoSceneryFade", L"1").c_str()) != 0;
+    s.hideHead = _wtoi(IniStr(L"HideHead", L"1").c_str()) != 0;
+    s.steadyTurns = _wtoi(IniStr(L"SteadyTurns", L"1").c_str()) != 0;
+    {
+        wchar_t k[32] = {};
+        GetPrivateProfileStringW(L"Test", L"SteadyTurnsKey", L"", k, 32, g_ini.c_str());  // (test only: never written)
+        s.steadyKey = k[0] ? ParseKey(k, 0) : 0;
+    }
+    s.headPasses = static_cast<int>(GetPrivateProfileIntW(L"Test", L"HeadPasses", 0, g_ini.c_str()));  // (test only: never written)
     s.dialogueFirst = _wtoi(IniStr(L"DialogueFirstPerson", L"0").c_str()) != 0;
     s.dialogueLook = _wtoi(IniStr(L"DialogueMouseLook", L"1").c_str()) != 0;
     s.lookKey = ParseKey(IniStr(L"DialogueLookKey", L"RButton"), VK_RBUTTON);
@@ -447,10 +503,15 @@ void LoadSettings(bool startup) {
     std::snprintf(bone, sizeof bone, s.boneId ? "bone ID %08X (picked by hand)" : "the head", s.boneId);
     LOG("settings: aim with the game camera at the head %s; body head spot %s, on %s", s.aimGame ? "on" : "off",
         s.useBody ? "on" : "off", bone);
-    LOG("settings: field of view %.0f %%, steps smoothed over %.2f s, never fade the player %s, dialogues %s, looking "
-        "around in them %s (hold %s)", s.fovScale * 100, s.stepSmooth, s.noFade ? "on" : "off",
+    LOG("settings: field of view %.0f %%, steps smoothed over %.2f s, never fade the player %s, scenery near the camera "
+        "stays solid %s, dialogues %s, looking around in them %s (hold %s)", s.fovScale * 100, s.stepSmooth,
+        s.noFade ? "on" : "off", s.noSceneryFade ? "on" : "off",
         s.dialogueFirst ? "in first person" : "with the game's own camera", s.dialogueLook ? "on" : "off",
         KeyText(s.lookKey).c_str());
+    LOG("settings: steady turns %s%s%s", s.steadyTurns ? "on" : "off", s.steadyKey ? "; test key " : "",
+        s.steadyKey ? KeyText(s.steadyKey).c_str() : "");
+    LOG("settings: head, hair and headgear hidden in first person (shadow kept) %s (passes 0x%X taken; 0 = all but the shadow)",
+        s.hideHead ? "on" : "off", s.headPasses);
 }
 
 // ---- shared with the camera thread ----
@@ -543,6 +604,15 @@ std::atomic<unsigned> g_talkStarts{0}, g_talkEnds{0}, g_talkCuts{0}, g_talkFrame
 std::atomic<float> g_talkStartFov{0}, g_talkStartDist{0}, g_talkEndFov{0};
 std::atomic<double> g_talkStartT{0}, g_talkLen{0};
 double g_talkWideT = -1;  // (under g_camBusy) since when the game's camera has been back behind the head
+// Dialogues by the game's own state (gamestates; 0.3.1 test 10): true while the game's answer decides, false while
+// the camera-cut guess does (the routine not found in this game version, or it failed).
+std::atomic<bool> g_talkNative{false};
+// The player's game states (gamestates::Read every kStateEveryS on the camera thread; the worker logs changes)
+constexpr double kStateEveryS = 0.25;
+constexpr unsigned kStateLinesMax = 400;  // change lines a session (then counted only)
+std::atomic<uint64_t> g_states0{0}, g_states1{0};
+std::atomic<bool> g_statesOk{false};
+double g_statesT = -1;  // (under g_camBusy)
 // The head bone's front, in its own frame: the body's front (model +Y) seen from the head bone, averaged over play.
 // (The first game test took the best of its 6 axes: it matched only 0.67, and the view looked up and to the right.)
 std::atomic<bool> g_talkFrontOk{false};
@@ -564,6 +634,13 @@ std::atomic<float> g_lookYawNow{0}, g_lookPitchNow{0};  // degrees the mouse tur
 std::atomic<float> g_swimLow{9.0f}, g_swimHigh{-9.0f}, g_swimStartZ{0.0f};
 double g_swimT = 0;                      // the last time the head was under kSwimZ (camera thread, under g_camBusy)
 double QpcNow();
+std::atomic<double> g_fpDrawnT{-1.0};    // when first person was last drawn (QpcNow)
+// The head's pieces (headhide) are hidden on every camera call that draws first person and given back on the first
+// one that clearly doesn't (first person off, a dialogue on the game's own camera, the predator arrow's view). A call
+// that is neither (a far camera: menus, the map) keeps them hidden this much longer after the last first-person frame,
+// in case another camera's call comes between two of ours. (0.3.1 test: a 0.25 s grace on every call = the head missing
+// for ~0.3 s at the start of a dialogue.)
+constexpr double kFpGrace = 0.05;
 std::atomic<bool> g_aimHold{true}, g_aimEarly{false}, g_noFade{true};
 std::atomic<unsigned> g_fadeSeen{0}, g_fadeZero{0}, g_fadeFrames{0}, g_staleFrames{0}, g_staleEvents{0};
 std::atomic<float> g_fadeMin{1.0f};
@@ -621,6 +698,14 @@ double g_offSum[3] = {}, g_offAimSum[3] = {};
 double g_lagSum[3] = {}, g_lagStep[3] = {};
 int g_lagN[3] = {};
 std::atomic<bool> g_follow{false};
+std::atomic<bool> g_steady{true};              // SteadyTurns (the test key flips it without touching the ini)
+std::atomic<float> g_steadyShiftMax{0.0f};     // m: the largest correction SteadyTurns made (stats, every 30 s)
+std::atomic<unsigned> g_steadyFrames{0};       // frames it moved the camera more than 1 cm (stats)
+float g_steadyViewYaw = 0.0f;                  // the view's last level direction (camera thread)
+bool g_steadyHaveYaw = false;
+float g_steadyW = 1.0f;                        // SteadyTurns' weight now (0 off foot; camera thread)
+double g_steadyT = -1.0;                       // when it was last updated
+std::atomic<unsigned> g_steadyOffFoot{0};      // frames it did nothing because the game said "not on foot" (stats)
 std::atomic<int> g_axis{-1};             // which way the camera looks (learnt): layout * 6 + axis
 std::atomic<float> g_axisScore{0};
 std::atomic<bool> g_calibReset{false};
@@ -1059,6 +1144,15 @@ void OnCamera(uintptr_t cam, float* pos, float* quat, float* fovOut) {
     g_calls.fetch_add(1, std::memory_order_relaxed);
     const uintptr_t ch = g_char.load(std::memory_order_relaxed);
     if (!ch) return;
+    // Head pieces (shadow kept): hidden if this call draws first person, given back if it clearly doesn't (decided on
+    // the way out of this function: kFpGrace)
+    struct HeadFrame {
+        uintptr_t ch;
+        int state = 0;  // 1 = first person drawn, -1 = the game's own view, 0 = neither
+        ~HeadFrame() {
+            headhide::Frame(ch, state > 0 || (state == 0 && QpcNow() - g_fpDrawnT.load(std::memory_order_relaxed) < kFpGrace));
+        }
+    } headFrame{ch};
     alignas(16) float m[16];
     if (!hc::CharacterMatrix(ch, m)) return;
     const V3 root{m[12], m[13], m[14]};
@@ -1189,7 +1283,29 @@ void OnCamera(uintptr_t cam, float* pos, float* quat, float* fovOut) {
             // Dialogues: a cut to a narrow lens starts one (not the predator arrow's camera coming back, not while
             // aiming: those zoom without a jump); it ends with the camera back behind the head at the usual lens.
             bool talking = g_talking.load(std::memory_order_relaxed);
-            {
+            // The game's own answer (its AI's "is the player in a dialogue?", state 0x4C): it starts and ends the
+            // dialogue, whatever the camera does. The camera-cut guess below only where the game cannot be asked.
+            const int said = gamestates::InDialogue(ch);
+            g_talkNative.store(said >= 0, std::memory_order_relaxed);
+            if (said >= 0) {
+                const double tq = QpcNow();
+                if (said && !talking) {
+                    g_talkWideT = -1;
+                    g_talkStartFov.store(base > 0 ? fov / base : 0.0f, std::memory_order_relaxed);
+                    g_talkStartDist.store(d, std::memory_order_relaxed);
+                    g_talkStartT.store(tq, std::memory_order_relaxed);
+                    g_talkCuts.store(0, std::memory_order_relaxed);
+                    g_talkStarts.fetch_add(1, std::memory_order_relaxed);
+                } else if (!said && talking) {
+                    g_talkEndFov.store(base > 0 ? fov / base : 0.0f, std::memory_order_relaxed);
+                    g_talkLen.store(tq - g_talkStartT.load(std::memory_order_relaxed), std::memory_order_relaxed);
+                    g_talkEnds.fetch_add(1, std::memory_order_relaxed);
+                } else if (said && cutNow) {
+                    g_talkCuts.fetch_add(1, std::memory_order_relaxed);
+                }
+                talking = said != 0;
+                g_talking.store(talking, std::memory_order_relaxed);
+            } else {
                 const double tq = QpcNow();
                 if (!talking) {
                     if (cutNow && !swimming && base > 0 && fov < base * kTalkFovIn &&
@@ -1256,6 +1372,18 @@ void OnCamera(uintptr_t cam, float* pos, float* quat, float* fovOut) {
                 hc::Len(p - g_lastGamePos), fov, g_fovBase.load(), d);
         }
         g_lastGamePos = p, g_haveGamePos = true;
+        {
+            const float camAt[3] = {p.x, p.y, p.z}, feet[3] = {root.x, root.y, root.z};
+            dialoguelight::SetRefs(camAt, feet);
+        }
+        // The player's game states, for the log (the game's lookup needs this thread)
+        if (const double tq = QpcNow(); g_statesT < 0 || tq - g_statesT >= kStateEveryS) {
+            g_statesT = tq;
+            uint64_t sm[2];
+            const bool ok = gamestates::Read(ch, sm);
+            g_states0.store(sm[0], std::memory_order_relaxed), g_states1.store(sm[1], std::memory_order_relaxed);
+            g_statesOk.store(ok, std::memory_order_release);
+        }
         // Learn which axis of the camera's rotation is "forward": the third-person camera looks at the character.
         if (g_axis.load(std::memory_order_relaxed) < 0 && d > 1.0f && d < 10.0f) {
             V3 dir = (root + V3{0, 0, kLookHeight}) - p;
@@ -1279,7 +1407,10 @@ void OnCamera(uintptr_t cam, float* pos, float* quat, float* fovOut) {
         g_camBusy.clear(std::memory_order_release);
     }
 
-    if (!g_headOn.load(std::memory_order_relaxed)) return;
+    if (!g_headOn.load(std::memory_order_relaxed)) {
+        headFrame.state = -1;
+        return;
+    }
     {
         const bool swim = g_swimming.load(std::memory_order_relaxed);  // (the diving camera sits 4-5 m away)
         const bool aimingAny =
@@ -1317,13 +1448,17 @@ void OnCamera(uintptr_t cam, float* pos, float* quat, float* fovOut) {
             if (d > g_handBackDist.load(std::memory_order_relaxed)) g_handBackDist.store(d, std::memory_order_relaxed);
             g_wroteGameCam.store(false, std::memory_order_relaxed);
             ArrowView(pos, p, quat);  // the game's own view and field of view, moved ArrowSide / ArrowUp
+            headFrame.state = -1;
             return;
         }
     }
     const bool talking = g_talking.load(std::memory_order_relaxed);
     if (talking) {
         g_talkFrames.fetch_add(1, std::memory_order_relaxed);
-        if (!g_talkFirst.load(std::memory_order_relaxed)) return;  // DialogueFirstPerson=0: the game's own shots
+        if (!g_talkFirst.load(std::memory_order_relaxed)) {  // DialogueFirstPerson=0: the game's own shots
+            headFrame.state = -1;
+            return;
+        }
     }
     const int axis = g_axis.load(std::memory_order_relaxed);
     V3 view;
@@ -1497,7 +1632,32 @@ void OnCamera(uintptr_t cam, float* pos, float* quat, float* fovOut) {
         if (fromBone) {
             const float lookW = std::clamp((view.z - kSwimLookNone) / (kSwimLookFrom - kSwimLookNone), 0.0f, 1.0f);
             const float fw = fwdNow, upm = g_up.load(std::memory_order_relaxed) + swimUpNow * lookW;
-            const V3 head = t + step * g_lead.load(std::memory_order_relaxed);
+            V3 head = t + step * g_lead.load(std::memory_order_relaxed);
+            // SteadyTurns: the head's level offset from the feet, turned from the body's front to the view's
+            if (const V3 lv{view.x, view.y, 0}; hc::Len(lv) > kSteadyMinView)
+                g_steadyViewYaw = std::atan2(lv.y, lv.x), g_steadyHaveYaw = true;
+            const V3 bodyFront{m[4], m[5], 0};
+            {
+                const int onFoot = gamestates::Has(ch, gamestates::kOnFoot);  // -1 = can't ask: as before 0.3.1 test 13
+                const double tq = QpcNow();
+                const float sdt = g_steadyT > 0 ? static_cast<float>(std::min(0.1, tq - g_steadyT)) : 0.0f;
+                g_steadyT = tq;
+                const float want = onFoot == 0 ? 0.0f : 1.0f;
+                g_steadyW += std::clamp(want - g_steadyW, -sdt / kSteadyBlendS, sdt / kSteadyBlendS);
+                if (onFoot == 0) g_steadyOffFoot.fetch_add(1, std::memory_order_relaxed);
+            }
+            if (g_steady.load(std::memory_order_relaxed) && g_steadyHaveYaw && talkW <= 0 && g_steadyW > 0.0f &&
+                !g_swimming.load(std::memory_order_relaxed) && hc::Len(bodyFront) > 0.1f) {
+                float a = g_steadyViewYaw - std::atan2(bodyFront.y, bodyFront.x);
+                a = std::remainder(a, 6.2831853f) * g_steadyW;  // (the short way round, then the weight)
+                const float c = std::cos(a), sn = std::sin(a);
+                const V3 off = head - root;
+                const V3 turned{off.x * c - off.y * sn, off.x * sn + off.y * c, off.z};
+                const float shift = hc::Len(turned - off);
+                if (shift > g_steadyShiftMax.load(std::memory_order_relaxed)) g_steadyShiftMax.store(shift, std::memory_order_relaxed);
+                if (shift > 0.01f) g_steadyFrames.fetch_add(1, std::memory_order_relaxed);
+                head = root + turned;
+            }
             const float sl = hc::Len(V3{step.x, step.y, 0});
             if (sl > 0.01f && !g_statBusy.test_and_set(std::memory_order_acquire)) {
                 // is the head late? its lead over the feet along their movement, by speed
@@ -1777,6 +1937,9 @@ void OnCamera(uintptr_t cam, float* pos, float* quat, float* fovOut) {
     }
     pos[0] = out.x, pos[1] = out.y, pos[2] = out.z;
     g_overrides.fetch_add(1, std::memory_order_relaxed);
+    nearfade::SetEye(out.x, out.y, out.z);  // (the scenery's fade is changed only around this spot, while it is fresh)
+    g_fpDrawnT.store(QpcNow(), std::memory_order_relaxed);
+    headFrame.state = 1;
     // The field of view drawn: AimZoom of the game's aiming zoom (below the usual value), eased over ZoomSmooth s.
     if (fovOut && *fovOut > 0.05f && *fovOut < 3.5f) {
         const float usual = g_fovBase.load(std::memory_order_relaxed), keep = g_aimZoom.load(std::memory_order_relaxed);
@@ -1818,6 +1981,14 @@ std::vector<std::string> g_info;
 ULONGLONG g_testPickAt = 0;  // [Test] PickAfter=<s>: PageUp on the full-body skeleton (stand-in)
 int g_testPickLeft = 0;       // [Test] PickPresses=<n> (default 1), 0.5 s apart
 
+std::string g_note;          // a short message in the middle of the screen (test key), until g_noteUntil
+ULONGLONG g_noteUntil = 0;
+constexpr ULONGLONG kNoteMs = 2500;
+void ShowNote(const char* text) {
+    std::lock_guard<std::mutex> l(g_infoLock);
+    g_note = text;
+    g_noteUntil = GetTickCount64() + kNoteMs;
+}
 void SetInfo(std::vector<std::string> lines) {
     std::lock_guard<std::mutex> l(g_infoLock);
     g_info = std::move(lines);
@@ -1973,6 +2144,7 @@ void ApplySettings() {
     g_lead.store(g_cfg.lead);
     g_aim.store(g_cfg.aim);
     g_follow.store(g_cfg.followHead);
+    g_steady.store(g_cfg.steadyTurns);
     g_aimGame.store(g_cfg.aimGame);
     g_aimBack.store(g_cfg.aimBack);
     g_aimSmooth.store(g_cfg.aimSmooth);
@@ -1980,6 +2152,8 @@ void ApplySettings() {
     g_zoomSmooth.store(g_cfg.zoomSmooth);
     g_aimHold.store(g_cfg.aimHold);
     g_noFade.store(g_cfg.noFade);
+    nearfade::SetEnabled(g_cfg.noSceneryFade);
+    headhide::SetEnabled(g_cfg.hideHead, static_cast<uint32_t>(g_cfg.headPasses));
     g_talkFirst.store(g_cfg.dialogueFirst);
     g_talkLook.store(g_cfg.dialogueLook);
     g_lookKey.store(g_cfg.lookKey);
@@ -2096,6 +2270,9 @@ DWORD WINAPI Worker(LPVOID) {
     ULONGLONG lastFrozenLog = 0, lastStaleLog = 0, lastGameFovCheck = 0;
     unsigned lastStale = 0, statStale = 0, lastHandBack = 0, lastNotArrow = 0;
     unsigned lastTalkStarts = 0, lastTalkEnds = 0, lastTalkFrames = 0;
+    uint64_t loggedStates[2] = {0, 0};
+    bool loggedStatesOk = false;
+    unsigned stateLines = 0, stateChangesUnlogged = 0;
     int loggedTalkAxis = -1;
     POINT lookCursor{};
     bool haveLookCursor = false;
@@ -2103,9 +2280,11 @@ DWORD WINAPI Worker(LPVOID) {
     ULONGLONG lastGameFovFile = 0;
     float loggedGameFov = -1, loggedFovScale = -1;
     FILETIME iniTime = IniTime();
+    int fadeHook = 0;  // nearfade::TryInstall: 0 waiting for the game's device, 1 hooked, -1 not possible
     for (;;) {
         Sleep(15);
         const ULONGLONG now = GetTickCount64();
+        if (fadeHook == 0) fadeHook = nearfade::TryInstall();
         const uintptr_t ch = hc::Character();
         if (ch != lastChar) {
             LOG("character: %p%s", reinterpret_cast<void*>(ch), ch ? "" : " (none: loading or title screen)");
@@ -2176,7 +2355,36 @@ DWORD WINAPI Worker(LPVOID) {
                 g_swimStartZ.load(), kSwimZ, kSwimHold, sw - lastSwimStarts);
             lastSwimStarts = sw;
         }
+        // The player's game states (the game's own: dialogue 0x4C and the ones not named yet), when they change
+        if (g_statesOk.load(std::memory_order_acquire)) {
+            const uint64_t st[2] = {g_states0.load(), g_states1.load()};
+            if (!loggedStatesOk || st[0] != loggedStates[0] || st[1] != loggedStates[1]) {
+                if (stateLines < kStateLinesMax) {
+                    const uint64_t on[2] = {st[0] & ~loggedStates[0], st[1] & ~loggedStates[1]};
+                    const uint64_t off[2] = {loggedStates[0] & ~st[0], loggedStates[1] & ~st[1]};
+                    char a[400], b[400], c[600];
+                    gamestates::Describe(on, a, sizeof a), gamestates::Describe(off, b, sizeof b);
+                    gamestates::Describe(st, c, sizeof c);
+                    if (!loggedStatesOk)
+                        LOG("game states: the player's now: %s", c);
+                    else
+                        LOG("game states: on %s; off %s (now: %s)%s", a, b, c,
+                            ++stateLines == kStateLinesMax ? " - further changes are only counted" : "");
+                } else {
+                    ++stateChangesUnlogged;
+                }
+                loggedStates[0] = st[0], loggedStates[1] = st[1], loggedStatesOk = true;
+            }
+        }
         if (const unsigned ts = g_talkStarts.load(); ts != lastTalkStarts) {
+            if (g_talkNative.load())
+                LOG("dialogue: the game says the player is in a dialogue (its state 0x%X; the game's camera at %.0f %% "
+                    "field of view, %.1f m from the feet; %u so far) - %s", gamestates::kInDialogue,
+                    g_talkStartFov.load() * 100, g_talkStartDist.load(), ts,
+                    !g_talkFirst.load()        ? "the game's own camera (DialogueFirstPerson=0)"
+                    : g_talkFrontOk.load() ? "first person, looking where the head looks"
+                                           : "first person, looking where the body faces (the head's front not learnt yet)");
+            else
             LOG("dialogue: the game's camera cut to a %.0f %% field of view, %.1f m from the feet: a dialogue (%u so far) - %s",
                 g_talkStartFov.load() * 100, g_talkStartDist.load(), ts,
                 !g_talkFirst.load()        ? "the game's own camera (DialogueFirstPerson=0)"
@@ -2185,8 +2393,13 @@ DWORD WINAPI Worker(LPVOID) {
             lastTalkStarts = ts;
         }
         if (const unsigned te = g_talkEnds.load(); te != lastTalkEnds) {
-            LOG("dialogue: over after %.1f s, %u shot(s) (the game's camera back behind the head at %.0f %% field of view)",
-                g_talkLen.load(), g_talkCuts.load() + 1, g_talkEndFov.load() * 100);
+            if (g_talkNative.load())
+                LOG("dialogue: over after %.1f s (the game's state 0x%X off), %u camera cut(s) meanwhile, the game's camera "
+                    "at %.0f %% field of view", g_talkLen.load(), gamestates::kInDialogue, g_talkCuts.load(),
+                    g_talkEndFov.load() * 100);
+            else
+                LOG("dialogue: over after %.1f s, %u shot(s) (the game's camera back behind the head at %.0f %% field of view)",
+                    g_talkLen.load(), g_talkCuts.load() + 1, g_talkEndFov.load() * 100);
             if (g_talkFirst.load())
                 LOG("dialogue: the view against the body's front: on average %+.0f degrees left (from %+.0f to %+.0f); the "
                     "head looked %+.0f up (not used: the view stays level)", g_talkYawAvg.load(), g_talkYawLo.load(), g_talkYawHi.load(), g_talkPitchAvg.load());
@@ -2200,6 +2413,9 @@ DWORD WINAPI Worker(LPVOID) {
             }
             lastTalkEnds = te;
         }
+        // The game's speaker light: every rig stays lit while a dialogue is drawn in first person
+        dialoguelight::SetKeep(g_talkFirst.load() && g_headOn.load() && g_talking.load() &&
+                               QpcNow() - g_talkDrawnT.load() < kTalkLookFresh);
         // Looking around in a dialogue: DialogueLookKey held while a dialogue is drawn in first person. Meanwhile the
         // mouse's movement and all presses are kept from the game (its cursor for the answers stays put).
         {
@@ -2335,6 +2551,13 @@ DWORD WINAPI Worker(LPVOID) {
                        : "not aiming", g_fov.load(), g_fovBase.load());
         }
         const bool focused = GetForegroundWindow() == g_window && !ModMenuOpen();
+        if (Pressed(g_cfg.steadyKey, focused)) {  // [Test] SteadyTurnsKey (game test only): SteadyTurns on / off
+            g_steady.store(!g_steady.load());
+            const char* note = g_steady.load() ? "Steady turns: ON (test)" : "Steady turns: OFF (test)";
+            LOG("test key: %s", note);
+            ShowNote(note);
+        }
+        headhide::Tick(ch);
         if (Pressed(g_cfg.toggleKey, focused)) {
             g_headOn.store(!g_headOn.load());
             LOG("head camera %s", g_headOn.load() ? "ON" : "OFF");
@@ -2455,6 +2678,12 @@ DWORD WINAPI Worker(LPVOID) {
                 "%.2f m, bone lost %u times",
                 (c - lastCalls) / s, (o - lastOver) / s, (h - lastHeld) / s, (a - lastAimed) / s,
                 reinterpret_cast<void*>(g_gameCam.load()), g_camDist.load(), g_lostCount.load());
+            const bool drewFirst = o != lastOver;  // first person was drawn in this period
+            if (const unsigned sf = g_steadyFrames.exchange(0); sf)
+                LOG("stats: steady turns moved the camera in %u frames (most %.1f cm)", sf, g_steadyShiftMax.exchange(0.0f) * 100.0f);
+            if (const unsigned so = g_steadyOffFoot.exchange(0); so)
+                LOG("stats: steady turns left the camera on the head in %u frames: the game said you were not on foot "
+                    "(its state 0x04 off: climbing, hanging, jumping, swimming)", so);
             lastCalls = c, lastOver = o, lastHeld = h, lastAimed = a, lastStats = now;
             double off[3] = {}, offA[3] = {}, lag[3] = {}, lagStep[3] = {};
             int offN = 0, offAN = 0, lagN[3] = {};
@@ -2474,8 +2703,16 @@ DWORD WINAPI Worker(LPVOID) {
             g_statBusy.clear(std::memory_order_release);
             const unsigned cu = g_cuts.load(), af = g_aimFrames.load();
             const unsigned tf = g_talkFrames.load();
-            LOG("stats: field of view %.3f (usual %.3f), aiming frames %u, camera cuts %u, dialogue frames %u", g_fov.load(),
-                g_fovBase.load(), af - lastAimFrames, cu - lastCuts, tf - lastTalkFrames);
+            LOG("stats: field of view %.3f (usual %.3f), aiming frames %u, camera cuts %u, dialogue frames %u (%s)", g_fov.load(),
+                g_fovBase.load(), af - lastAimFrames, cu - lastCuts, tf - lastTalkFrames,
+                g_talkNative.load() ? "dialogues: the game's own state" : "dialogues: by the camera cut");
+            if (unsigned lc = 0, lk = 0, rc = 0, rk = 0; dialoguelight::TakeCounts(lc, lk, rc, rk), lc || rc)
+                LOG("stats: dialogue light: the game synced its light rigs %u time(s), %u rig(s) kept lit meanwhile; "
+                    "updated a rig %u time(s), %u time(s) put back on where it was lit", lc, lk, rc, rk);
+            if (stateChangesUnlogged) {
+                LOG("stats: game states changed %u more time(s) (not logged: over %u lines)", stateChangesUnlogged, kStateLinesMax);
+                stateChangesUnlogged = 0;
+            }
             lastTalkFrames = tf;
             lastCuts = cu, lastAimFrames = af;
             const unsigned bf = g_bodyFrames.load(), bm = g_bodyMiss.load(), gw = g_gameCamWrites.load();
@@ -2501,6 +2738,18 @@ DWORD WINAPI Worker(LPVOID) {
             if (const unsigned fs = g_fadeSeen.exchange(0), fz = g_fadeZero.exchange(0), fn = g_fadeFrames.exchange(0); fn)
                 LOG("stats: the game faded the player out in %u of %u frames (fully in %u, lowest %.2f)%s", fs, fn, fz,
                     g_fadeMin.exchange(1.0f), fs ? " - set back to 1 (NoFade)" : "");
+            if (const nearfade::Stats nf = nearfade::TakeStats(); !(nf.maps + nf.updates)) {
+                if (fadeHook == 1 && drewFirst && g_cfg.noSceneryFade)
+                    LOG("stats: scenery fade: no buffer of PassParams' size was written through the hooked context while first "
+                        "person was drawn - the game's near-camera fade is still on");
+            } else {
+                LOG("stats: scenery fade: %u PassParams-sized buffers written (%u by Map, %u by UpdateSubresource): "
+                    "fade distance set to 0 in %u (the game's was %.2f m; %u bytes), seen from elsewhere %u (nearest %.1f m "
+                    "from the camera), already 0 in %u, not PassParams %u", nf.maps + nf.updates, nf.maps, nf.updates,
+                    nf.changed, nf.gameDist, nf.bytes, nf.otherEye, nf.otherEye ? nf.eyeOff : 0.0f, nf.alreadyOff, nf.notShape);
+                if (!nf.changed && g_cfg.noSceneryFade)
+                    LOG("stats: scenery fade: no buffer was changed - the game's near-camera fade is still on");
+            }
             if (const unsigned sf = g_staleFrames.exchange(0), se = g_staleEvents.load() - statStale; sf || se)
                 LOG("stats: a skeleton copy stopped being updated %u time(s); the camera kept the last live head spot in %u "
                     "frames", se, sf);
@@ -2531,6 +2780,9 @@ DWORD WINAPI Worker(LPVOID) {
                       g_headOn.load() ? "ON" : "off");
         info.push_back(buf);
         info.push_back(camhook::Installed() ? "camera hook: in place" : "camera hook: NOT FOUND (nothing will move)");
+        info.push_back(!g_talkNative.load() ? "dialogues: by the camera cut (the game's state not found)"
+                       : g_talking.load()  ? "dialogues: the game's own state - IN A DIALOGUE"
+                                           : "dialogues: the game's own state - not in one");
         if (!ch) info.push_back("no character (loading?)");
         else if (bodyWorks) {
             const uint32_t id = g_boneId.load();
@@ -2573,18 +2825,27 @@ DWORD WINAPI Worker(LPVOID) {
 }
 
 void Frame(float, HWND hwnd) {
-    if (!g_cfg.showInfo) return;
     std::vector<std::string> lines;
+    std::string note;
     {
         std::lock_guard<std::mutex> l(g_infoLock);
-        lines = g_info;
+        if (g_cfg.showInfo) lines = g_info;
+        if (GetTickCount64() < g_noteUntil) note = g_note;
     }
-    if (lines.empty()) return;
     RECT rc{};
     GetClientRect(hwnd, &rc);
     const float scale = rc.bottom > 0 ? rc.bottom / 1080.0f : 1.0f;
     const float size = kInfoSize * scale;
     ImFont* font = ImGui::GetFont();
+    if (!note.empty()) {  // the test key's message, in the middle of the screen, a third of the way down
+        const float ns = size * 1.4f, pad = 8 * scale;
+        const ImVec2 t = font->CalcTextSizeA(ns, FLT_MAX, 0.0f, note.c_str());
+        const float nx = (rc.right - t.x) * 0.5f, ny = rc.bottom * 0.33f;
+        ImDrawList* fg = ImGui::GetForegroundDrawList();
+        fg->AddRectFilled(ImVec2(nx - pad, ny - pad), ImVec2(nx + t.x + pad, ny + t.y + pad), kInfoBack, 4 * scale);
+        fg->AddText(font, ns, ImVec2(nx, ny), kInfoText, note.c_str());
+    }
+    if (lines.empty()) return;
     float w = 0, h = 0;
     for (const std::string& s : lines) {
         const ImVec2 t = font->CalcTextSizeA(size, FLT_MAX, 0.0f, s.c_str());
@@ -2617,6 +2878,8 @@ DWORD WINAPI InitThread(LPVOID) {
         g_testPickLeft = static_cast<int>(GetPrivateProfileIntW(L"Test", L"PickPresses", 1, g_ini.c_str()));
     }
     if (!hc::InitCharacter()) return 0;
+    gamestates::Init();
+    dialoguelight::Init();
     Sleep(2000);
     startup::HookSetupLock hookLock;
     const bool camOk = camhook::Install(&OnCamera);

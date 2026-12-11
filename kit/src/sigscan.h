@@ -13,4 +13,9 @@ std::vector<uintptr_t> FindAll(const char* pattern);
 // plugin already hooked. *hooked = found that way. Hooking it again chains after the other plugin's hook.
 // Only for patterns whose first instructions take exactly 5 bytes or more in whole instructions.
 uintptr_t FindFunction(const char* pattern, int* count = nullptr, bool* hooked = nullptr);
+// A game class's vtable, by the class's name. Every game class has a "type function" (`mov eax, <CRC32 of the
+// name>; ret`) in slot 8 of its vtable; the vtable is the one place in the exe's data that points at it. Returns 0
+// unless the type function and then the vtable are each found exactly once; *typeFns / *vtables (optional) get the
+// counts, for the log. Scans the whole exe: call it once at start, not every frame.
+uintptr_t FindVtable(const char* className, int* typeFns = nullptr, int* vtables = nullptr);
 }

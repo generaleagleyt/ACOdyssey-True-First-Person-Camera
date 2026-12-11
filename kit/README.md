@@ -40,8 +40,8 @@ versions used.
 |---|---|---|
 | `log` | `LOG(...)` lines, kept in memory until `logx::Commit(path)` (the launcher copy of the game never writes) | all |
 | `startup` | `PluginDir()`, `WaitForGameWindow()`, `HookSetupLock` (plugins set hooks up one at a time) | all |
-| `sigscan` | finds byte patterns in the game's code; `FindFunction` also finds a function another plugin already hooked (its first 5 bytes replaced by a jump) | all |
-| `overlay` | draws with Dear ImGui on top of the game (DirectX 11 Present hook); reads screen colours; menu input; `SetPointer` (the mod places ImGui's pointer, for a menu open during play); `KeyMessages` / `CharMessages` (whether typed keys reach the window as messages) | all |
+| `sigscan` | finds byte patterns in the game's code; `FindFunction` also finds a function another plugin already hooked (its first 5 bytes replaced by a jump); `FindVtable` finds a game class's method table from its name | all |
+| `overlay` | draws with Dear ImGui on top of the game (DirectX 11 Present hook); reads screen colours; menu input; `SetPointer` (the mod places ImGui's pointer, for a menu open during play); `KeyMessages` / `CharMessages` (whether typed keys reach the window as messages); `CreateTexture` / `ReleaseTexture` (a picture for `AddImage`; the backend samples without mipmaps, so resize to the size on screen first); `Device()` (the game's D3D11 device once the overlay is set up, for hooking the game's own device context: True First Person Camera's scenery fade) | all |
 | `input` | keeps chosen keys (or all, for a menu) from the game; mouse wheel; during play also mouse movement (`SetCapture(on, movement)`, `TakeMovement`); keys held when capture ends stay hidden until let go; `RawDown`; stand-in raw events (`SurvivalTest_RawInput`) | Survival, Menu |
 | `gameevents` | hooks game classes' constructors/destructors by class name; a mod hands in its own list (`Watch` table) and polls `Event`s | all |
 | `callwatch` | calls a function of the mod whenever a chosen game routine runs, with its registers, without changing it | Survival, Research |

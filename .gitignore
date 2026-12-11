@@ -6,8 +6,9 @@ dist/
 external/
 kit/external/
 
-# Local only
+# Local only (research and experiments are not part of the released mod)
 CHANGELOG.txt
+research/
 
 # Ships inside the release zip (goes to Nexus, not GitHub)
 release/README.txt

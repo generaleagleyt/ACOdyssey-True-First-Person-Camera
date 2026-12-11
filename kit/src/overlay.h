@@ -3,6 +3,7 @@
 // in which the mod draws (bars, tiles, a settings window...).
 #include <windows.h>
 
+#include <cstdint>
 #include <functional>
 #include <string>
 #include <utility>
@@ -37,5 +38,16 @@ void SetPointer(bool own, float x = 0.0f, float y = 0.0f);
 // typed keys reach it as Windows messages at all (a game reading only raw input may get none).
 unsigned KeyMessages();
 unsigned CharMessages();
+
+// A picture for ImGui to draw (ImDrawList::AddImage): `rgba` = w*h pixels, row by row, each 0xAABBGGRR (red in the
+// lowest byte). Returns its ImTextureID, 0 if it can't be made (no device yet). Call from the draw function; give it
+// back with ReleaseTexture when done (or when making a new one in its place).
+uint64_t CreateTexture(const uint32_t* rgba, int w, int h);
+void ReleaseTexture(uint64_t id);
+
+// The game's DirectX 11 device (ID3D11Device*, the one its swapchain draws with; not AddRef'd), once the overlay is
+// set up on the game's first real frame; nullptr before that. Any thread. For a mod that hooks the game's own device
+// context (True First Person Camera's near-camera fade).
+void* Device();
 
 }  // namespace overlay

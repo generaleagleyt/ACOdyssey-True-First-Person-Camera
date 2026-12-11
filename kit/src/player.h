@@ -62,7 +62,8 @@ int Level();
 // Leaves the value alone while the game uses it for its own effects. Cheap to call every frame.
 bool SetSpeed(float factor);
 
-// Whether the player is in water (Steam 1.5.6: two flag bytes in the character, found with SwimProbe snapshots).
+// Whether the player is in water (Steam 1.5.6: two flag bytes in the character's FireComponent, found by its vtable;
+// where they were found is logged once per character). Cheap after the first call for a character.
 enum class Water { Unknown, Land, Swimming, Wading };  // Swimming includes diving; Wading = feet/knees in a river
 Water WaterState();
 // The candidate bytes behind WaterState, for the log (research).

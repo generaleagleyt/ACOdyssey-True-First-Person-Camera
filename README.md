@@ -27,15 +27,27 @@ For players: released on Nexus: [True First Person Camera](https://www.nexusmods
   `ForwardRide` above 7-9 m/s: a galloping horse, ~12 m/s; running stays under ~6.5), `Up`, `Side`; the
   view keeps the game's rotation, turned so it meets the game's aim line `AimDistance` m ahead (the crosshair).
   Steps: the height follows the head over `StepSmooth` s (at most 4 cm above / 10 cm below it).
+  `SteadyTurns`: the head's level offset from the feet is turned by the angle between the body's front and the view
+  (the camera stays in front of the body along the view while a crouched body turns around its hips); only on foot,
+  as the game says: its state 0x04, asked every frame through the game's own state test (the second call in
+  exe+0x21E3AB0); off it (ledges, climbing, jumps, swimming) the camera follows the head, blended over 0.25 s.
 - **Swimming / diving** (the head under 0.6 m above the feet; the head may be down to 2 m below them): `ForwardSwim`
   instead of `Forward` and `UpSwim` m higher, blended in from 0.3 to 1 m/s in any
   direction (treading water keeps `ForwardSlow`); `UpSwim` fades out looking down (full to ~15 degrees down, none
   from ~37); no step smoothing; the game's narrower diving view is not aiming and its far diving camera not the
   predator arrow.
-- **Dialogues** (`DialogueFirstPerson=1`, experimental, off by default): a cut of the game's camera (a jump > 1.5 m, the feet still) to a field of
-  view under 77 % of the usual one starts a dialogue (the game's dialogue lenses are 0.24-0.66 against 0.88; the bow
-  and the predator arrow zoom without a jump); it ends when the camera is back 0.8-4 m behind the head at over 92 %.
-  Meanwhile: no aiming, the usual field of view, and the view along the head bone's front (the body's front, model
+- **Dialogues** (both settings): the game's own state says when the player is in one (`src/gamestates.cpp`: the
+  routine its AI uses for "is the player in a dialogue?", exe+0x21E3AB0, state 0x4C, found by its bytes and called on
+  the camera thread every frame). Only if that routine is not found (another game version) the old guess: a cut of
+  the game's camera (a jump > 1.5 m, the feet still) to a field of view under 77 % of the usual one starts a dialogue;
+  it ends when the camera is back 0.8-4 m behind the head at over 92 %. The log also lists the player's game states
+  when they change ("game states: on ... off ..."). With `DialogueFirstPerson=1` (experimental, off by default):
+  every speaker light the game puts up stays lit until the dialogue is over (`src/dialoguelight.cpp`: the light-rig
+  sync exe+0x2B719A0 hooked, the lit rigs added to its wanted list while a first-person dialogue is drawn; and the
+  per-rig update exe+0x2B7B5E0, which every frame places a rig's lights by the shot's frame and sets their
+  brightness, 0 = off: a rig the game puts out is placed again by the frame it had when last lit, at that
+  brightness; and the shot's frame itself, whose origin sits on whoever the game's camera shows: a frame on the
+  player, its origin within 0.6 m across of the feet, is swapped for the last frame on someone else within 6 m), and meanwhile: no aiming, the usual field of view, and the view along the head bone's front (the body's front, model
   +Y, seen from the head bone and averaged while playing on land; used from 300 frames on if steady over 0.7; the
   body's front until then), its left / right only (at most 70 degrees from the body's front), level (the game's
   dialogue poses tilt the head ~20 degrees up), smoothed over 0.3 s, turned from the last gameplay rotation; back to the game's view over
@@ -44,18 +56,27 @@ For players: released on Nexus: [True First Person Camera](https://www.nexusmods
   input module (GetRawInputData hook) keeps the mouse's movement and all presses from the game and the view turns
   0.05 degrees per count on top of the head's (not smoothed; up to 120 / 70 degrees from the body's front); kept
   until the dialogue ends. The worker manages the capture (every 15 ms), so it can't stay stuck; a Windows cursor
-  that moved meanwhile is put back (the game's answer cursor is one). Not recognised: story scenes that zoom in
-  smoothly without a cut (taken for aiming).
+  that moved meanwhile is put back (the game's answer cursor is one).
 - **Aiming** (the game's field of view 10 % below its usual value): the game shoots along its own camera's line,
   so the gameplay camera object's own position (+0x60, vtable exe+0x412ADE8) is put `AimBack` m behind the eyes on
   the line of view (further back until 0.8 m clear of every bone, so the game does not fade the body out). On
   each aim change the camera holds still relative to the feet for 0.35 s, then glides back over `AimSmooth` s.
+- **Known limit**: the bow's auto-aim (Hunter's slow-motion snap) turns the game's camera for the game's own spot,
+  so the arrow can land a little off the head's line.
 - **The predator arrow**: the gameplay camera itself flies off with the arrow. Further than 4 m while aiming, it is
   left to the game (moved `ArrowSide` / `ArrowUp` m in its own frame so the arrow sits in the middle), until it is
   back within 3 m (or 4 m after aiming, or 15 s).
 - **Field of view**: the drawn value x `FovScale` / the game's own `FOVScale` (read from `ACOdyssey.ini`).
 - **NoFade**: the game fades the player out when its own camera comes near (character +0xAC); a faded player's
   skeleton stops updating. The plugin sets it back to 1 every frame while the camera is on.
+- **NoSceneryFade** (`src/nearfade.cpp`): scenery near the camera is the GPU's job. Every material pixel shader with
+  the camera fade compares the pixel's distance from `eyePosition` with `CameraTAAFadeStartDist` (~2 m) in the
+  `PassParams` constant buffer and, when closer (and the material is flagged), discards a checkerboard of pixels that
+  TAA blends into see-through. The plugin hooks the game's own `ID3D11DeviceContext` (from the overlay's device)
+  `Map` / `Unmap` / `UpdateSubresource`; on the Unmap of a constant buffer of PassParams' size (0x670..0x1000 bytes)
+  whose layout fits and whose eye is within 3 m of the drawn first-person camera, it writes 0 to +0x08 (only a `ge`
+  reads it: 0 = never). Offsets: +0x00 / +0x04 the two dither switches (0 / 1), +0x08 the distance, +0x10 /
+  +0x20 the eye this / last frame (the shaders' reflection data).
 
 ## Files
 
@@ -65,6 +86,7 @@ For players: released on Nexus: [True First Person Camera](https://www.nexusmods
 | `src/bones.cpp` | The skeleton search by shape (fallback) |
 | `src/camhook.cpp` | Finding and hooking the game's camera copy |
 | `src/character.cpp` | The player's character and its matrix |
+| `src/nearfade.cpp` | Scenery near the camera stays solid (the game's PassParams constant buffer) |
 | `data/ModMenu/True First Person Camera.ini` | The ACO Mod Menu page (goes to `plugins\ModMenu\`) |
 | `test/testhost.cpp` | The stand-in: a fake character, skeleton and camera copy that loads the `.asi` |
 
@@ -87,7 +109,7 @@ into the game, keeping the player's ini. `scripts\make-release.ps1` builds the p
 
 `python test\run-tests.py [folder] [scene ...]` runs every scene (or the ones named) side by side, each in a folder
 of its own with its own ini (written from the table in the script), and prints one OK / FAIL line per scene with
-its checks (all 18 take ~30 s). The folder defaults to `%TEMP%\tfpc-tests`; each scene's output and log stay there.
+its checks (all 19 take ~30 s). The folder defaults to `%TEMP%\tfpc-tests`; each scene's output and log stay there.
 
 `build\Release\HeadCamTest.exe <folder> <seconds> <mode>` (what the script runs) loads
 `<folder>\TrueFirstPersonCamera.asi` into a window with a fake character, skeleton (in the game's layout, with a
@@ -98,8 +120,11 @@ flies off: the game's view), `airkill` (a narrowed view, the feet falling, the g
 zoom: stays first person), `nolist` (no bone list: the skeleton search takes over), `ride`
 (5 m/s keeps `Forward`, 12 m/s uses `ForwardRide`), `swim` (the head 0.25 m above, then 0.40 m below the feet, with a
 narrower field of view and the game's camera 5.5 m away: the camera stays on the head), `talk` / `talkgame` (a
-dialogue: cuts to narrow lenses, the head turning, the right mouse button held and the mouse moved through the
-stand-in's raw input; first person along the head's front, or the game's shots with `DialogueFirstPerson=0`); what each
+dialogue: the game's state on 0.2 s before cuts to narrow lenses, the head turning, the right mouse button held and
+the mouse moved through the stand-in's raw input; first person along the head's front, or the game's shots with
+`DialogueFirstPerson=0`, handed over on the state alone), `talkcut` (the game's routine not found: told by the cut), `fade`
+(a real DirectX 11 device: PassParams-like constant buffers written by Map and UpdateSubresource; the fade distance
+must be 0 in the first-person one only, and 2 again after `NoSceneryFade=0`); what each
 one sets up and expects is described at its code. `[Test] PickAfter=<s>` (and `PickPresses=<n>`, 0.5 s apart) in
 the ini presses PageUp (the `pick` test).
 

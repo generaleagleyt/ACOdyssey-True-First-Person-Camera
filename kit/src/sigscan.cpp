@@ -2,6 +2,7 @@
 
 #include <windows.h>
 
+#include <cstdio>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -120,5 +121,45 @@ uintptr_t FindFunction(const char* pattern, int* count, bool* hooked) {
     }
     if (count) *count = n;
     return at;
+}
+
+namespace {
+constexpr int kTypeFnSlot = 8;  // a game vtable's slot 8 is its class's type function
+
+uint32_t Crc32(const char* s) {  // same as zlib.crc32: game type ids are the CRC32 of the class name
+    uint32_t c = 0xFFFFFFFFu;
+    for (; *s; ++s) {
+        c ^= static_cast<uint8_t>(*s);
+        for (int k = 0; k < 8; ++k) c = (c >> 1) ^ (0xEDB88320u & (0u - (c & 1u)));
+    }
+    return ~c;
+}
+}  // namespace
+
+uintptr_t FindVtable(const char* className, int* typeFns, int* vtables) {
+    if (typeFns) *typeFns = 0;
+    if (vtables) *vtables = 0;
+    const uint32_t id = Crc32(className);
+    char pattern[32];
+    snprintf(pattern, sizeof pattern, "B8 %02X %02X %02X %02X C3", id & 0xFF, (id >> 8) & 0xFF, (id >> 16) & 0xFF, id >> 24);
+    int count = 0;
+    const uintptr_t typeFn = Find(pattern, &count);
+    if (typeFns) *typeFns = count;
+    if (count != 1) return 0;
+    const uintptr_t base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
+    const IMAGE_SECTION_HEADER* sec = IMAGE_FIRST_SECTION(nt);
+    std::vector<uintptr_t> hits;
+    for (int i = 0; i < nt->FileHeader.NumberOfSections; ++i, ++sec) {
+        const DWORD ch = sec->Characteristics;
+        if (!(ch & IMAGE_SCN_CNT_INITIALIZED_DATA) || (ch & IMAGE_SCN_MEM_EXECUTE) || !(ch & IMAGE_SCN_MEM_READ)) continue;
+        const auto* p = reinterpret_cast<const uintptr_t*>(base + sec->VirtualAddress);
+        const size_t n = (sec->Misc.VirtualSize < sec->SizeOfRawData ? sec->Misc.VirtualSize : sec->SizeOfRawData) / 8;
+        for (size_t k = kTypeFnSlot; k < n; ++k)
+            if (p[k] == typeFn) hits.push_back(reinterpret_cast<uintptr_t>(p + k - kTypeFnSlot));
+    }
+    if (vtables) *vtables = static_cast<int>(hits.size());
+    return hits.size() == 1 ? hits[0] : 0;
 }
 }  // namespace sigscan

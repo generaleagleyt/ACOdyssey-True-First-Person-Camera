@@ -53,6 +53,7 @@ ID3D11RenderTargetView* g_rtv = nullptr;
 HWND g_hwnd = nullptr;
 bool g_imguiReady = false;
 bool g_failed = false;
+std::atomic<void*> g_deviceOut{nullptr};  // Device(): set once the overlay is ready
 std::chrono::steady_clock::time_point g_last;
 
 // ---- Pixel sampling (SetSamplePoints): a 4x1 CPU-readable copy of chosen back-buffer pixels ----
@@ -248,6 +249,7 @@ bool InitImGui(IDXGISwapChain* swap) {
     }
     g_last = std::chrono::steady_clock::now();
     g_imguiReady = true;
+    g_deviceOut.store(g_device, std::memory_order_release);
     LOG("overlay: ready on window %p (%ux%u)", g_hwnd, desc.BufferDesc.Width, desc.BufferDesc.Height);
     return true;
 }
@@ -437,6 +439,41 @@ void Uninstall() {
     if (g_resizeTarget) MH_DisableHook(g_resizeTarget);
 }
 
+uint64_t CreateTexture(const uint32_t* rgba, int w, int h) {
+    if (!g_device || !rgba || w <= 0 || h <= 0) return 0;
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = static_cast<UINT>(w);
+    td.Height = static_cast<UINT>(h);
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_IMMUTABLE;
+    td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    D3D11_SUBRESOURCE_DATA init{rgba, static_cast<UINT>(w) * 4, 0};
+    ID3D11Texture2D* tex = nullptr;
+    if (FAILED(g_device->CreateTexture2D(&td, &init, &tex))) {
+        LOG("overlay: could not make a %dx%d picture", w, h);
+        return 0;
+    }
+    D3D11_SHADER_RESOURCE_VIEW_DESC vd{};
+    vd.Format = td.Format;
+    vd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    vd.Texture2D.MipLevels = 1;
+    ID3D11ShaderResourceView* view = nullptr;
+    const HRESULT hr = g_device->CreateShaderResourceView(tex, &vd, &view);
+    tex->Release();  // the view keeps it
+    if (FAILED(hr)) {
+        LOG("overlay: could not make a view of a %dx%d picture", w, h);
+        return 0;
+    }
+    return reinterpret_cast<uint64_t>(view);
+}
+
+void ReleaseTexture(uint64_t id) {
+    if (id) reinterpret_cast<ID3D11ShaderResourceView*>(id)->Release();
+}
+
 void SetSamplePoints(const std::vector<std::pair<float, float>>& points) {
     if (points == g_points) return;
     g_points = points;
@@ -468,6 +505,8 @@ void SetMenuInput(bool on, bool drawCursor) {
 
 unsigned KeyMessages() { return g_keyMsgs.load(); }
 unsigned CharMessages() { return g_charMsgs.load(); }
+
+void* Device() { return g_deviceOut.load(std::memory_order_acquire); }
 
 void SetPointer(bool own, float x, float y) {
     g_ownPointer = own;
