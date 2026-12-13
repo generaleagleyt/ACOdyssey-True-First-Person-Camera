@@ -23,8 +23,9 @@ add_library(TrueFirstPersonCamera SHARED
     src/nearfade.cpp
     src/headhide.cpp
     src/gamestates.cpp
-    src/dialoguelight.cpp)
-aco_kit_use(TrueFirstPersonCamera log sigscan startup overlay gamesettings input)
+    src/dialoguelight.cpp
+    src/camtarget.cpp)
+aco_kit_use(TrueFirstPersonCamera log sigscan startup overlay gamesettings input callwatch)
 target_compile_definitions(TrueFirstPersonCamera PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS)
 target_compile_options(TrueFirstPersonCamera PRIVATE /W4 /utf-8)
 set_target_properties(TrueFirstPersonCamera PROPERTIES SUFFIX ".asi")

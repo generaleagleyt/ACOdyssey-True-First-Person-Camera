@@ -21,8 +21,26 @@ int InDialogue(uintptr_t character);
 // One state, through the game's own test (with its lock): 1 on, 0 off, -1 = can't ask. Camera thread only.
 int Has(uintptr_t character, int state);
 // On foot on the ground (test 13 log, 2026-12-11): on while walking, running, sneaking, aiming; off while hanging from
-// a ledge or climbing (0x0A), jumping or falling (0x29, 0x1B), swimming (0x03 0x0F) and in dialogues.
+// a ledge or climbing (0x0A), jumping, falling (0x1B, 0x29, 0x03 0x0F), swimming and in dialogues.
 constexpr int kOnFoot = 0x04;
+// Where the player is, as the game's own navigation filter asks it (exe+0x20EC6C0, NavigationSpaceFilter: 0x12, else
+// 0x11, else 0x0F, else the ground) and its underwater bubble effect (UnderwaterBubbleFXComponent tests 0x12). The
+// logs of 0.3.1 tests 10-16 agree for 0x0F: on between every jump's start (0x1B / 0x29) and its landing (0x3F).
+constexpr int kInAir = 0x0F;
+constexpr int kInWater = 0x11;     // swimming on the surface
+constexpr int kUnderwater = 0x12;  // diving
+// Hanging from a ledge or climbing (0x0A), and the moves onto and off a ledge (0x2A: dropping into a hang over an edge,
+// letting go). Seen in the 0.3.1 test logs (test 13, 2026-12-12 08:02: 0x2A 0.5 s, then 0x0A).
+constexpr int kClimbing = 0x0A;
+constexpr int kLedgeMove = 0x2A;
+// Moving about freely (0.3.2 test 2 log, 2026-12-12): on with 0x04 while standing, walking, running (with 0x06) and
+// sneaking (with 0x09 0x18); off in every action: takedowns (0x15), the bow out / aiming (0x1D 0x2F 0x5B / 0x5C),
+// landing (0x3F), fighting moves (0x04 alone, 0x64, 0x45, 0x4E), in the air, hanging, swimming.
+constexpr int kFreeMove = 0x05;
+constexpr int kLanding = 0x3F;  // with 0x04, the moment after a jump or a drop lands (0x0F off)
+// A takedown (assassination) in progress: on for each of 5 in the test-2 log (sneaking, standing, from the air), with
+// 0x16; 0x54 too for the sneaking one. The game's camera narrows its view and swings out meanwhile.
+constexpr int kTakedown = 0x15;
 // Every state that is on (for the log), read without the game's lock (read-only, a torn read is only a wrong log
 // line); camera thread only (it calls the game's lookup). False = no state object.
 bool Read(uintptr_t character, uint64_t mask[2]);

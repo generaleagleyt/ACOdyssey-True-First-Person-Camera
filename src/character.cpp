@@ -42,7 +42,9 @@ size_t ReadSafe(uintptr_t addr, void* out, size_t n) {
     MEMORY_BASIC_INFORMATION mbi{};
     if (!VirtualQuery(reinterpret_cast<void*>(addr), &mbi, sizeof mbi)) return 0;
     if (mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS))) return 0;
-    if (!(mbi.Protect & (PAGE_READWRITE | PAGE_READONLY | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_READ)))
+    // (PAGE_EXECUTE_WRITECOPY: the exe's .tls code section, marked writable, is mapped that way until written)
+    if (!(mbi.Protect & (PAGE_READWRITE | PAGE_READONLY | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_READ |
+                         PAGE_EXECUTE_WRITECOPY)))
         return 0;
     const uintptr_t end = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
     if (addr + n > end) n = end - addr;

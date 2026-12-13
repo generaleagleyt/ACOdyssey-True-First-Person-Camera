@@ -50,6 +50,8 @@ SCENES = {
     'fov': (24, {'AimZoom': '1'}, {'GameFovScale100': '100'}),
     'arrow': (24, {}, {}),
     'airkill': (24, {}, {}),
+    'arrownative': (24, {}, {}),  # the arrow by the game's camera target: a far aiming camera after it
+    'arrownozoom': (24, {}, {}),  # the arrow by the game's camera target: no predator zoom before it
     'print': (18, dict(BODY, StepSmooth='0.10'), {}),
     'freeze': (18, dict(BODY, StepSmooth='0.10'), {}),
     'stale': (18, dict(BODY, StepSmooth='0.10'), {}),
@@ -65,18 +67,22 @@ SCENES = {
     'fade': (17, {}, {}),  # NoSceneryFade: the game's PassParams constant buffer (a real DirectX 11 device)
     'sneak': (14, BODY, {}),  # SteadyTurns: the body turns 90 degrees under a still view
     'sneakoff': (14, dict(BODY, SteadyTurns='0'), {}),
-    'hang': (14, BODY, {}),  # SteadyTurns: not on foot (the game's state 0x04 off): the camera follows the head
+    'hang': (16, BODY, {}),  # SteadyTurns: hanging (the game's states 0x04 off, 0x0A on): the camera follows the head
+    'airstep': (14, BODY, {}),
+    'crouchload': (14, BODY, {}),
+    'takedown': (14, BODY, {}),   # a takedown: steady turns lets go (the game's states 0x05 off, 0x15 on)
+    'lookdown': (14, BODY, {}),   # looking down at the body: steady turns eases off  # the game's camera still beside the body: the view axis is the game's (+Y), not learnt  # SteadyTurns: 0.6 s in the air (0x04 off, 0x0F on), the head low: kept; not swimming
     'head': (20, {}, {}),  # HideHead: records taken in first person, given back at once (menus, a rebuilt proxy)
 }
 
 # What each part of the mod is tested by
 AREAS = {
     'camera': ['print', 'freeze', 'stale', 'step', 'nolist', 'pick'],  # the head spot: skeletons, bones, steps
-    'aiming': ['aim', 'aimgame', 'zoom', 'hold', 'fov', 'arrow', 'airkill', 'aimclear'],
+    'aiming': ['aim', 'aimgame', 'zoom', 'hold', 'fov', 'arrow', 'airkill', 'arrownative', 'arrownozoom', 'aimclear'],
     'riding': ['ride', 'swim'],                  # the forward offsets by speed, swimming and diving
     'dialogue': ['talk', 'talkgame', 'talkcut'],
     'fade': ['fade'],                            # NoSceneryFade
-    'turns': ['sneak', 'sneakoff', 'hang'],              # SteadyTurns
+    'turns': ['sneak', 'sneakoff', 'hang', 'airstep', 'crouchload', 'takedown', 'lookdown'],  # SteadyTurns, the view axis
     'head': ['head'],                            # HideHead
 }
 SMOKE = ['print']
@@ -85,8 +91,9 @@ FILE_AREAS = {
     'src/headhide.cpp': ['head'], 'src/headhide.h': ['head'], 'src/headassets.h': ['head'],
     'src/nearfade.cpp': ['fade'], 'src/nearfade.h': ['fade'],
     'src/bones.cpp': ['camera'], 'src/bones.h': ['camera'],
-    'src/gamestates.cpp': ['dialogue', 'turns'], 'src/gamestates.h': ['dialogue', 'turns'],
+    'src/gamestates.cpp': ['dialogue', 'turns', 'riding'], 'src/gamestates.h': ['dialogue', 'turns', 'riding'],
     'src/dialoguelight.cpp': ['dialogue'], 'src/dialoguelight.h': ['dialogue'],
+    'src/camtarget.cpp': ['aiming'], 'src/camtarget.h': ['aiming'],
 }
 # main.cpp: a changed line naming one of these is that area's (case ignored)
 AREA_WORDS = {

@@ -137,8 +137,18 @@ void Describe(const uint64_t mask[2], char* out, size_t outSize) {
     out[0] = 0;
     auto add = [&](int s) {
         if (len + 40 >= outSize) return;
-        len += std::snprintf(out + len, outSize - len, "%s0x%02X%s", len ? " " : "", s,
-                             s == kInDialogue ? " (in a dialogue)" : "");
+        const char* name = s == kInDialogue  ? " (in a dialogue)"
+                           : s == kOnFoot     ? " (on foot)"
+                           : s == kInAir      ? " (in the air)"
+                           : s == kInWater    ? " (in water)"
+                           : s == kUnderwater ? " (under water)"
+                           : s == kClimbing   ? " (hanging / climbing)"
+                           : s == kLedgeMove  ? " (onto / off a ledge)"
+                           : s == kFreeMove   ? " (moving freely)"
+                           : s == kLanding    ? " (landing)"
+                           : s == kTakedown   ? " (takedown)"
+                                              : "";
+        len += std::snprintf(out + len, outSize - len, "%s0x%02X%s", len ? " " : "", s, name);
     };
     for (int b = 0; b < 63; ++b)
         if (mask[0] >> b & 1) add(b + 1);

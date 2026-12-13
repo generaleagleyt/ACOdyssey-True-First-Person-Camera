@@ -24,6 +24,7 @@
 
 #include "bones.h"
 #include "camhook.h"
+#include "camtarget.h"
 #include "common.h"
 #include "gamesettings.h"
 #include "dialoguelight.h"
@@ -35,7 +36,7 @@
 #include "overlay.h"
 #include "startup.h"
 
-#define HEADCAM_VERSION "0.3.1"
+#define HEADCAM_VERSION "0.3.2"
 
 namespace {
 
@@ -44,9 +45,14 @@ using hc::V3;
 // ---- Tuning ----
 constexpr float kMaxCamDist = 15.0f;        // a camera further than this from the player is not the gameplay camera
 constexpr float kMaxBoneDist = 3.0f;        // a "bone" further than this from the player's feet is lost
-constexpr float kLookHeight = 1.4f;         // the third-person camera looks at about this height (for learning)
-constexpr int kCalibSamples = 300;          // camera frames used to learn which way the camera looks
-constexpr float kCalibMinScore = 0.7f;
+constexpr float kLookHeight = 1.4f;         // the third-person camera looks at about this height (the log's check)
+// Which way the game's camera looks: +Y of its rotation, stored x, y, z, w (Axis() number 2). The engine's own
+// convention (Z up, Y forward, as the character's matrix, whose +Y row is the body's front). Before 0.3.2 it was learnt
+// from 300 frames of the camera looking at the character; after loading a save crouched (the camera close and low, and
+// still) that picked a wrong axis twice ("-Y (wxyz)", "+X (wxyz)"), whose direction does not turn with the view: the
+// camera then sat beside or behind the body depending on which way you walked. The learning stays as a check for the log.
+constexpr int kViewAxis = 2;
+constexpr int kCalibSamples = 300;          // camera frames for that check
 constexpr float kHeadMinTop = 1.25f, kHeadMaxTop = 2.1f;  // a skeleton's highest bone must be at head height
 constexpr int kHeadSamples = 240;           // frames of running used to learn which way the head bone faces
 constexpr float kHeadMinSpeed = 2.0f;       // m/s: only while running is "where it goes" = "where the head faces"
@@ -95,16 +101,32 @@ constexpr float kHeadTopX = 0.139f, kHeadTopY = 0.0f, kHeadTopZ = 0.0f;
 // in front of the body along the view; with the body facing the view (running, aiming) nothing changes. The view's
 // level part must be at least this long to give its direction (looking straight up / down: the last one is kept).
 constexpr float kSteadyMinView = 0.2f;
-// ...and only on foot on the ground, as the game itself says (its state 0x04, gamestates::kOnFoot): hanging from a
-// ledge (test 13) the head is far from the hips toward the wall, and turning the view swung the camera around the hips
-// into the ledge. Off foot the camera follows the head; the change is blended over this long (no jump on a grab).
+// ...but not while hanging from a ledge or climbing, as the game itself says (its states 0x0A and 0x2A,
+// gamestates::kClimbing / kLedgeMove): hanging (test 13) the head is far from the hips toward the wall, and turning the
+// view swung the camera around the hips into the ledge. Then the camera follows the head; the change is blended over
+// kSteadyBlendS (no jump on a grab). Off foot otherwise (the game's state 0x04 off: a jump, a step down, a fall) it
+// stays on for kSteadyOffFootS: 0.3.1 let go at once, and every short drop while sneaking snapped the camera to the
+// real head and back (2026-12-12 test: "rotating away from the body, then jumping back" after loading a save crouched:
+// a 0.5 s drop, the game's states 0x03 0x0F "in the air"). A longer time off foot (a long fall) lets go too.
 constexpr float kSteadyBlendS = 0.25f;
+constexpr double kSteadyOffFootS = 1.5;
+// 0.3.2 test 2: steady turns moved the camera up to 1.4 m in takedowns, landings and fights (the head far from the
+// hips in those moves, the body turned from the view). So it works only while the game says you move about freely
+// (its state 0x05, gamestates::kFreeMove: standing, walking, running, sneaking), and keeps going through a short
+// moment in the air or landing (0x0F / 0x3F, under kSteadyOffFootS since 0x05 went off: a step down). Any other
+// action lets go (blended over kSteadyBlendS).
+// Looking down at your body (the user, test 2: "sneaking, looking down and moving in circles, I could see the camera
+// next to the body"): it fades out from kSteadyDownFrom to kSteadyDownTo (the view's height part: -sin of the pitch),
+// so the body is under the camera when you look at it; looking ahead it keeps the camera steady.
+constexpr float kSteadyDownFrom = -0.26f;  // ~15 degrees down: full
+constexpr float kSteadyDownTo = -0.71f;    // ~45 degrees down: none (the camera on the head)
 // Swimming and diving (2026-12-05 game test of 0.1.0): swimming, the head lies 0.30 m above the feet, diving lower,
 // and the 0.3 m minimum sent the camera to a stand-in skeleton's highest bone (above the swimmer, or under water). A
-// head (found by the game's bone list) may be as low as kBodyLowZ. A head under kSwimZ = in the water:
-// diving narrows the game's field of view as aiming does, and its camera sits 4-5 m away as the predator arrow's
-// does (the view was handed to the game), so neither is looked for until the head has been above kSwimZ for
-// kSwimHold s. (A dodge-roll's head is at 0.85 m; crouching higher.)
+// head (found by the game's bone list) may be as low as kBodyLowZ. In the water (0.3.2: the game's own states 0x11 in
+// water / 0x12 under water; before, and still where the game can't be asked: the head under kSwimZ, which every hard
+// landing also did): diving narrows the game's field of view as aiming does, and its camera sits 4-5 m away as the
+// predator arrow's does (the view was handed to the game), so neither is looked for until the player has been out of
+// the water for kSwimHold s. (A dodge-roll's head is at 0.85 m; crouching higher.)
 constexpr float kBodyLowZ = -2.0f, kSwimZ = 0.6f;
 constexpr double kSwimHold = 1.5, kSwimFresh = 0.5;
 // Swimming along (0.1.0 game test 2: still in the water the camera sat nicely above it, swimming it dipped under, and
@@ -632,7 +654,9 @@ std::atomic<unsigned> g_lookHolds{0};
 std::atomic<long> g_lookCounts{0};
 std::atomic<float> g_lookYawNow{0}, g_lookPitchNow{0};  // degrees the mouse turned the view from the head's (left, up)
 std::atomic<float> g_swimLow{9.0f}, g_swimHigh{-9.0f}, g_swimStartZ{0.0f};
-double g_swimT = 0;                      // the last time the head was under kSwimZ (camera thread, under g_camBusy)
+std::atomic<bool> g_swimNative{false};      // swimming told by the game's own states (else by the head's height)
+std::atomic<bool> g_swimStartUnder{false};  // the last swim started under water (the game's state 0x12)
+double g_swimT = 0;                      // the last time the player was in the water (camera thread, under g_camBusy)
 double QpcNow();
 std::atomic<double> g_fpDrawnT{-1.0};    // when first person was last drawn (QpcNow)
 // The head's pieces (headhide) are hidden on every camera call that draws first person and given back on the first
@@ -653,6 +677,7 @@ std::atomic<unsigned> g_rideFrames{0};
 std::atomic<float> g_speedMax{0.0f};
 // The predator arrow (any game camera flying off while aiming): left to the game until it comes back near the player
 std::atomic<bool> g_handedBack{false};
+std::atomic<bool> g_handNative{false};  // the last hand-back was the game's own answer (camtarget), not the guess
 std::atomic<unsigned> g_handBacks{0};
 std::atomic<float> g_handBackDist{0.0f};
 // The game's aiming camera as we moved it (+0x60) minus where the game had it, in the view's frame (right, up), from
@@ -705,9 +730,16 @@ float g_steadyViewYaw = 0.0f;                  // the view's last level directio
 bool g_steadyHaveYaw = false;
 float g_steadyW = 1.0f;                        // SteadyTurns' weight now (0 off foot; camera thread)
 double g_steadyT = -1.0;                       // when it was last updated
-std::atomic<unsigned> g_steadyOffFoot{0};      // frames it did nothing because the game said "not on foot" (stats)
-std::atomic<int> g_axis{-1};             // which way the camera looks (learnt): layout * 6 + axis
-std::atomic<float> g_axisScore{0};
+std::atomic<unsigned> g_steadyOffFoot{0};      // frames it did nothing: the game said "not moving freely" (stats)
+std::atomic<unsigned> g_steadyClimb{0};        // ...of them: hanging / climbing (the game's states 0x0A / 0x2A)
+std::atomic<unsigned> g_steadyTakedown{0};     // ...of them: a takedown (0x15)
+std::atomic<unsigned> g_steadyKeptAir{0};      // frames it kept turning in the air / landing under kSteadyOffFootS
+std::atomic<unsigned> g_steadyLookDown{0};     // frames looking down faded it (partly or fully)
+double g_steadyOffSince = -1.0;                // when the game last said "not moving freely" (camera thread)
+std::atomic<int> g_axis{kViewAxis};      // which way the camera looks: layout * 6 + axis (kViewAxis)
+std::atomic<float> g_axisScore{0};       // the check: how well kViewAxis pointed at the character (1 = exactly)
+std::atomic<int> g_axisFit{-1};          // the check: the axis that pointed at it best (-1 = not done yet)
+std::atomic<float> g_axisFitScore{0};
 std::atomic<bool> g_calibReset{false};
 std::atomic<int> g_headFwd{-1}, g_headUp{-1};  // which axes of the head bone's rotation are its front / its top
 std::atomic<float> g_headFwdScore{0}, g_headUpScore{0};
@@ -725,6 +757,7 @@ std::atomic_flag g_camBusy = ATOMIC_FLAG_INIT;
 uintptr_t g_knownCams[8] = {};
 double g_acc[12] = {};
 int g_accN = 0;
+bool g_axisChecked = false;
 double g_accF[12] = {}, g_accU[12] = {};
 int g_accFN = 0, g_accUN = 0;
 V3 g_lastRoot{};
@@ -1196,6 +1229,7 @@ void OnCamera(uintptr_t cam, float* pos, float* quat, float* fovOut) {
         if (g_calibReset.exchange(false)) {
             for (double& a : g_acc) a = 0;
             g_accN = 0;
+            g_axisChecked = false;
             g_haveRoot = false;
             g_haveGamePos = false;
             g_fwdNow = -1.0f, g_aimW = 0.0f, g_lastFrameT = 0;
@@ -1267,9 +1301,17 @@ void OnCamera(uintptr_t cam, float* pos, float* quat, float* fovOut) {
                 if (V3 hm; BodyHeadModel(ch, hm))
                     g_headZ.store(hm.z, std::memory_order_relaxed), g_headZT.store(tq, std::memory_order_relaxed);
                 const float hz = g_headZ.load(std::memory_order_relaxed);
-                if (tq - g_headZT.load(std::memory_order_relaxed) < kSwimFresh && hz < kSwimZ) {
+                // The game's own answer (its states 0x11 in water, 0x12 under water); the head's height only where the
+                // game can't be asked (the head under 0.6 m also on every hard landing: 0.3.1 test logs).
+                const int onSurface = gamestates::Has(ch, gamestates::kInWater), under = gamestates::Has(ch, gamestates::kUnderwater);
+                const bool native = onSurface >= 0 && under >= 0;
+                g_swimNative.store(native, std::memory_order_relaxed);
+                const bool wet = native ? (onSurface > 0 || under > 0)
+                                        : tq - g_headZT.load(std::memory_order_relaxed) < kSwimFresh && hz < kSwimZ;
+                if (wet) {
                     if (!swimming) {
                         g_swimStarts.fetch_add(1, std::memory_order_relaxed), g_swimStartZ.store(hz, std::memory_order_relaxed);
+                        g_swimStartUnder.store(under > 0, std::memory_order_relaxed);
                         swimming = true;
                     }
                     g_swimT = tq;
@@ -1384,8 +1426,10 @@ void OnCamera(uintptr_t cam, float* pos, float* quat, float* fovOut) {
             g_states0.store(sm[0], std::memory_order_relaxed), g_states1.store(sm[1], std::memory_order_relaxed);
             g_statesOk.store(ok, std::memory_order_release);
         }
-        // Learn which axis of the camera's rotation is "forward": the third-person camera looks at the character.
-        if (g_axis.load(std::memory_order_relaxed) < 0 && d > 1.0f && d < 10.0f) {
+        // The check for the log (once per character): the third-person camera looks at about the character; how well
+        // does kViewAxis point there, and which axis points there best? (Only logged: a still, close, low camera after
+        // a crouched load fits a wrong axis better.)
+        if (!g_axisChecked && d > 1.0f && d < 10.0f) {
             V3 dir = (root + V3{0, 0, kLookHeight}) - p;
             const float l = hc::Len(dir);
             if (l > 0.5f) {
@@ -1395,9 +1439,10 @@ void OnCamera(uintptr_t cam, float* pos, float* quat, float* fovOut) {
                     int best = 0;
                     for (int c = 1; c < 12; ++c)
                         if (g_acc[c] > g_acc[best]) best = c;
-                    const float score = static_cast<float>(g_acc[best] / g_accN);
-                    g_axisScore.store(score);
-                    if (score >= kCalibMinScore) g_axis.store(best);
+                    g_axisScore.store(static_cast<float>(g_acc[kViewAxis] / g_accN));
+                    g_axisFitScore.store(static_cast<float>(g_acc[best] / g_accN));
+                    g_axisFit.store(best);
+                    g_axisChecked = true;
                     for (double& a : g_acc) a = 0;
                     g_accN = 0;
                 }
@@ -1416,11 +1461,16 @@ void OnCamera(uintptr_t cam, float* pos, float* quat, float* fovOut) {
         const bool aimingAny =
             !swim && (g_aiming.load(std::memory_order_relaxed) || g_aimEarly.load(std::memory_order_relaxed));
         bool handed = g_handedBack.load(std::memory_order_relaxed);
+        // 0.3.2: the game's own answer (camtarget.h): its camera follows the predator arrow. Handed to the game exactly
+        // while it does; no distance, zoom or aiming test. The guess below only when the game's reader was not found.
+        const int arrowNative = camtarget::ArrowFlying();
         // A far narrow-view camera that was not the arrow stays ours until it is back near or the narrow view ends
-        bool notArrow = g_notArrow.load(std::memory_order_relaxed);
+        bool notArrow = arrowNative < 0 && g_notArrow.load(std::memory_order_relaxed);
         if (notArrow && (!aimingAny || d < kRetakeDist)) notArrow = false;
-        if (!handed && !notArrow && aimingAny && d > kHandBackDist) {
-            if (QpcNow() - g_arrowZoomT.load(std::memory_order_relaxed) >= kArrowZoomRecent) {
+        if (arrowNative < 0 && !handed && !notArrow && aimingAny && d > kHandBackDist) {
+            // a takedown (the game's state 0x15) is never the arrow
+            if (gamestates::Has(ch, gamestates::kTakedown) > 0 ||
+                QpcNow() - g_arrowZoomT.load(std::memory_order_relaxed) >= kArrowZoomRecent) {
                 notArrow = true;  // no predator aim view before it (an air assassination, a finisher): first person
                 g_notArrows.fetch_add(1, std::memory_order_relaxed);
                 g_notArrowDist.store(d, std::memory_order_relaxed);
@@ -1432,15 +1482,17 @@ void OnCamera(uintptr_t cam, float* pos, float* quat, float* fovOut) {
         if (notArrow && d > g_notArrowDist.load(std::memory_order_relaxed))
             g_notArrowDist.store(d, std::memory_order_relaxed);
         g_notArrow.store(notArrow, std::memory_order_relaxed);
-        if (!handed && !notArrow && aimingAny && d > kHandBackDist) {
+        if (arrowNative >= 0 ? !handed && arrowNative == 1 : !handed && !notArrow && aimingAny && d > kHandBackDist) {
             handed = true;
+            g_handNative.store(arrowNative >= 0, std::memory_order_relaxed);
             g_handBacks.fetch_add(1, std::memory_order_relaxed);
             g_handBackT.store(QpcNow(), std::memory_order_relaxed);
             g_handZoomAgo.store(QpcNow() - g_arrowZoomT.load(std::memory_order_relaxed), std::memory_order_relaxed);
             g_arrowR.store(g_aimMovedR.load(std::memory_order_relaxed), std::memory_order_relaxed);
             g_arrowU.store(g_aimMovedU.load(std::memory_order_relaxed), std::memory_order_relaxed);
-        } else if (handed && (swim || d < kRetakeDist || (!aimingAny && d < kHandBackDist) ||
-                              QpcNow() - g_handBackT.load(std::memory_order_relaxed) > kHandBackMax)) {
+        } else if (handed && (arrowNative >= 0 ? arrowNative == 0
+                                               : swim || d < kRetakeDist || (!aimingAny && d < kHandBackDist) ||
+                                                     QpcNow() - g_handBackT.load(std::memory_order_relaxed) > kHandBackMax)) {
             handed = false;
         }
         g_handedBack.store(handed, std::memory_order_relaxed);
@@ -1638,18 +1690,33 @@ void OnCamera(uintptr_t cam, float* pos, float* quat, float* fovOut) {
                 g_steadyViewYaw = std::atan2(lv.y, lv.x), g_steadyHaveYaw = true;
             const V3 bodyFront{m[4], m[5], 0};
             {
-                const int onFoot = gamestates::Has(ch, gamestates::kOnFoot);  // -1 = can't ask: as before 0.3.1 test 13
+                // -1 = can't ask: as before 0.3.1 test 13 (always on)
+                const int free = gamestates::Has(ch, gamestates::kFreeMove);
+                const bool climbing = gamestates::Has(ch, gamestates::kClimbing) > 0 || gamestates::Has(ch, gamestates::kLedgeMove) > 0;
+                const bool takedown = free == 0 && gamestates::Has(ch, gamestates::kTakedown) > 0;
+                const bool airborne = free == 0 && (gamestates::Has(ch, gamestates::kInAir) > 0 ||
+                                                    gamestates::Has(ch, gamestates::kLanding) > 0);
                 const double tq = QpcNow();
                 const float sdt = g_steadyT > 0 ? static_cast<float>(std::min(0.1, tq - g_steadyT)) : 0.0f;
                 g_steadyT = tq;
-                const float want = onFoot == 0 ? 0.0f : 1.0f;
+                if (free != 0) g_steadyOffSince = -1.0;
+                else if (g_steadyOffSince < 0) g_steadyOffSince = tq;
+                const bool shortHop = airborne && !climbing && tq - g_steadyOffSince < kSteadyOffFootS;
+                const float want = !climbing && (free != 0 || shortHop) ? 1.0f : 0.0f;
                 g_steadyW += std::clamp(want - g_steadyW, -sdt / kSteadyBlendS, sdt / kSteadyBlendS);
-                if (onFoot == 0) g_steadyOffFoot.fetch_add(1, std::memory_order_relaxed);
+                if (want == 0.0f) g_steadyOffFoot.fetch_add(1, std::memory_order_relaxed);
+                if (climbing) g_steadyClimb.fetch_add(1, std::memory_order_relaxed);
+                else if (takedown) g_steadyTakedown.fetch_add(1, std::memory_order_relaxed);
+                else if (shortHop) g_steadyKeptAir.fetch_add(1, std::memory_order_relaxed);
             }
             if (g_steady.load(std::memory_order_relaxed) && g_steadyHaveYaw && talkW <= 0 && g_steadyW > 0.0f &&
                 !g_swimming.load(std::memory_order_relaxed) && hc::Len(bodyFront) > 0.1f) {
                 float a = g_steadyViewYaw - std::atan2(bodyFront.y, bodyFront.x);
-                a = std::remainder(a, 6.2831853f) * g_steadyW;  // (the short way round, then the weight)
+                // looking down at the body: less of it (kSteadyDownFrom / kSteadyDownTo)
+                float downW = std::clamp((view.z - kSteadyDownTo) / (kSteadyDownFrom - kSteadyDownTo), 0.0f, 1.0f);
+                downW = downW * downW * (3.0f - 2.0f * downW);
+                if (downW < 1.0f) g_steadyLookDown.fetch_add(1, std::memory_order_relaxed);
+                a = std::remainder(a, 6.2831853f) * g_steadyW * downW;  // (the short way round, then the weights)
                 const float c = std::cos(a), sn = std::sin(a);
                 const V3 off = head - root;
                 const V3 turned{off.x * c - off.y * sn, off.x * sn + off.y * c, off.z};
@@ -2294,7 +2361,7 @@ DWORD WINAPI Worker(LPVOID) {
             g_haveLocal.store(false);
             g_runs.clear();
             g_run = -1;
-            g_axis.store(-1);
+            g_axisFit.store(-1);
             g_calibReset.store(true);
             g_headFwd.store(-1), g_headUp.store(-1);
             g_headReset.store(true);
@@ -2311,10 +2378,12 @@ DWORD WINAPI Worker(LPVOID) {
         if (const uintptr_t c = g_newCam.exchange(0))
             LOG("camera: a camera object near the player: %p (vtable exe+0x%llX), %.2f m from the feet", reinterpret_cast<void*>(c),
                 static_cast<unsigned long long>(hc::ReadPtr(c) - hc::ExeBase()), g_camDist.load());
-        const int axis = g_axis.load();
-        if (axis != loggedAxis && axis >= 0) {
-            LOG("camera: it looks along %s of its rotation (score %.2f of 1)", AxisName(axis), g_axisScore.load());
-            loggedAxis = axis;
+        if (const int fit = g_axisFit.load(); fit != loggedAxis && fit >= 0) {
+            LOG("camera: it looks along %s of its rotation (the game's convention); check over %d frames: it pointed at the "
+                "character %.2f of 1%s%s%s", AxisName(kViewAxis), kCalibSamples, g_axisScore.load(),
+                fit == kViewAxis ? " (the best fit)" : " - the best fit was ", fit == kViewAxis ? "" : AxisName(fit),
+                fit == kViewAxis ? "" : " (a still or very close camera; not used)");
+            loggedAxis = fit;
         }
         const int hf = g_headFwd.load(), hu = g_headUp.load();
         if (hf != loggedHeadFwd && hf >= 0) LOG("head: the bone's front is %s (score %.2f of 1)", AxisName(hf), g_headFwdScore.load());
@@ -2350,9 +2419,16 @@ DWORD WINAPI Worker(LPVOID) {
             lastFrozenEv = fe, lastFrozenNo = fn, lastFrozenLog = now;
         }
         if (const unsigned sw = g_swimStarts.load(); sw != lastSwimStarts) {
-            LOG("swimming: the head is %.2f m above the feet (under %.1f m): the field of view is not taken for aiming, nor "
-                "a far camera for the predator arrow, until it has been higher for %.1f s (%u time(s))",
-                g_swimStartZ.load(), kSwimZ, kSwimHold, sw - lastSwimStarts);
+            if (g_swimNative.load())
+                LOG("swimming: the game says the player is %s (its state 0x%02X; the head %.2f m above the feet): the field "
+                    "of view is not taken for aiming, nor a far camera for the predator arrow, until %.1f s out of the water "
+                    "(%u time(s))", g_swimStartUnder.load() ? "under water" : "in water",
+                    g_swimStartUnder.load() ? gamestates::kUnderwater : gamestates::kInWater, g_swimStartZ.load(), kSwimHold,
+                    sw - lastSwimStarts);
+            else
+                LOG("swimming: the head is %.2f m above the feet (under %.1f m; the game's own water states can't be asked): "
+                    "the field of view is not taken for aiming, nor a far camera for the predator arrow, until it has been "
+                    "higher for %.1f s (%u time(s))", g_swimStartZ.load(), kSwimZ, kSwimHold, sw - lastSwimStarts);
             lastSwimStarts = sw;
         }
         // The player's game states (the game's own: dialogue 0x4C and the ones not named yet), when they change
@@ -2475,7 +2551,14 @@ DWORD WINAPI Worker(LPVOID) {
                 loggedGameFov = gs, loggedFovScale = g_fovScale.load();
             }
         }
-        if (const unsigned hb = g_handBacks.load(); hb != lastHandBack && !g_handedBack.load()) {
+        if (const unsigned hb = g_handBacks.load(); hb != lastHandBack && !g_handedBack.load() && g_handNative.load()) {
+            LOG("camera: the predator arrow (the game's camera followed a projectile, up to %.1f m out) - left to the "
+                "game until the arrow ended (%u time(s) so far); its view moved %+.2f m right, %+.2f m up (ArrowSide / "
+                "ArrowUp) in %u frames; the aiming camera had been moved %+.2f m right, %+.2f m up",
+                g_handBackDist.exchange(0), hb, g_arrowSide.load(), g_arrowUp.load(), g_arrowShifted.exchange(0),
+                g_arrowR.load(), g_arrowU.load());
+            lastHandBack = hb;
+        } else if (hb != lastHandBack && !g_handedBack.load()) {
             LOG("camera: the game's camera flew off while aiming (up to %.1f m: the predator arrow?) - left to the game "
                 "until it came back (%u time(s) so far); its view moved %+.2f m right, %+.2f m up (ArrowSide / ArrowUp) "
                 "in %u frames; the aiming camera had been moved %+.2f m right, %+.2f m up", g_handBackDist.exchange(0), hb,
@@ -2682,8 +2765,16 @@ DWORD WINAPI Worker(LPVOID) {
             if (const unsigned sf = g_steadyFrames.exchange(0); sf)
                 LOG("stats: steady turns moved the camera in %u frames (most %.1f cm)", sf, g_steadyShiftMax.exchange(0.0f) * 100.0f);
             if (const unsigned so = g_steadyOffFoot.exchange(0); so)
-                LOG("stats: steady turns left the camera on the head in %u frames: the game said you were not on foot "
-                    "(its state 0x04 off: climbing, hanging, jumping, swimming)", so);
+                LOG("stats: steady turns left the camera on the head in %u frames: the game said you were not moving "
+                    "freely (its state 0x05 off): hanging or climbing (0x0A / 0x2A) in %u, a takedown (0x15) in %u, other "
+                    "actions (aiming, fighting, landing, a fall) in the rest", so, g_steadyClimb.exchange(0),
+                    g_steadyTakedown.exchange(0));
+            if (const unsigned sk = g_steadyKeptAir.exchange(0); sk)
+                LOG("stats: steady turns kept on in %u frames in the air or landing within %.1f s of moving freely (a "
+                    "step down, a hop)", sk, kSteadyOffFootS);
+            if (const unsigned sd = g_steadyLookDown.exchange(0); sd)
+                LOG("stats: steady turns eased off in %u frames: you looked down (fully on the head below %.0f degrees)", sd,
+                    std::asin(-kSteadyDownTo) * 57.29578f);
             lastCalls = c, lastOver = o, lastHeld = h, lastAimed = a, lastStats = now;
             double off[3] = {}, offA[3] = {}, lag[3] = {}, lagStep[3] = {};
             int offN = 0, offAN = 0, lagN[3] = {};
@@ -2813,7 +2904,7 @@ DWORD WINAPI Worker(LPVOID) {
         }
         if (!bodyWorks && ch && g_useBody.load())
             info.push_back("head bone: not found yet (looking for it; PageUp/PageDown pick one by hand)");
-        std::snprintf(buf, sizeof buf, "view direction: %s", axis >= 0 ? "learnt" : "learning (use a normal third-person camera)");
+        std::snprintf(buf, sizeof buf, "view direction: %s of the game camera's rotation", AxisName(g_axis.load()));
         info.push_back(buf);
         std::snprintf(buf, sizeof buf, "forward %.2f/%.2f/%.2f/%.2f m, up %.2f (+%.2f swimming), side %.2f, lead %.1f, %s%s   "
                       "(ini or Mod Menu)", g_cfg.forwardSlow, g_cfg.forward, g_cfg.forwardRide, g_cfg.forwardSwim, g_cfg.up,
@@ -2885,6 +2976,7 @@ DWORD WINAPI InitThread(LPVOID) {
     const bool camOk = camhook::Install(&OnCamera);
     const bool overlayOk = overlay::Install(nullptr, Frame, L"");
     g_inputOk.store(input::Install());  // (looking around in dialogues: the mouse's movement kept from the game)
+    camtarget::Install();               // (the predator arrow: the game's own camera target; MinHook is set up by now)
     hookLock.Release();
     if (!overlayOk) LOG("overlay could not be installed: no info box (keys still work)");
     if (!camOk) LOG("no camera hook: the camera can't be moved (another game version?)");

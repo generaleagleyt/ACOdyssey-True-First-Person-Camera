@@ -27,11 +27,17 @@ For players: released on Nexus: [True First Person Camera](https://www.nexusmods
   `ForwardRide` above 7-9 m/s: a galloping horse, ~12 m/s; running stays under ~6.5), `Up`, `Side`; the
   view keeps the game's rotation, turned so it meets the game's aim line `AimDistance` m ahead (the crosshair).
   Steps: the height follows the head over `StepSmooth` s (at most 4 cm above / 10 cm below it).
+  The view is the game camera rotation's +Y axis (quaternion stored x, y, z, w), the game's own rule in every
+  situation.
   `SteadyTurns`: the head's level offset from the feet is turned by the angle between the body's front and the view
-  (the camera stays in front of the body along the view while a crouched body turns around its hips); only on foot,
-  as the game says: its state 0x04, asked every frame through the game's own state test (the second call in
-  exe+0x21E3AB0); off it (ledges, climbing, jumps, swimming) the camera follows the head, blended over 0.25 s.
-- **Swimming / diving** (the head under 0.6 m above the feet; the head may be down to 2 m below them): `ForwardSwim`
+  (the camera stays in front of the body along the view while a crouched body turns around its hips); only while
+  the game says the player moves freely (its state 0x05, asked every frame through the game's own state test, the
+  second call in exe+0x21E3AB0), kept through up to 1.5 s in the air or landing (0x0F / 0x3F) so a step down
+  doesn't let go, never while hanging or onto a ledge (0x0A / 0x2A); anything else (takedowns, fights, jumps,
+  swimming) the camera follows the head, blended over 0.25 s. It fades out looking down (full above ~15 degrees
+  down, none from ~45), so the body is under the camera when you look at it.
+- **Swimming / diving** (the game's states 0x11 in water / 0x12 under water; only if they can't be read, the head
+  under 0.6 m above the feet; the head may be down to 2 m below them): `ForwardSwim`
   instead of `Forward` and `UpSwim` m higher, blended in from 0.3 to 1 m/s in any
   direction (treading water keeps `ForwardSlow`); `UpSwim` fades out looking down (full to ~15 degrees down, none
   from ~37); no step smoothing; the game's narrower diving view is not aiming and its far diving camera not the
@@ -63,9 +69,14 @@ For players: released on Nexus: [True First Person Camera](https://www.nexusmods
   each aim change the camera holds still relative to the feet for 0.35 s, then glides back over `AimSmooth` s.
 - **Known limit**: the bow's auto-aim (Hunter's slow-motion snap) turns the game's camera for the game's own spot,
   so the arrow can land a little off the head's line.
-- **The predator arrow**: the gameplay camera itself flies off with the arrow. Further than 4 m while aiming, it is
-  left to the game (moved `ArrowSide` / `ArrowUp` m in its own frame so the arrow sits in the middle), until it is
-  back within 3 m (or 4 m after aiming, or 15 s).
+- **The predator arrow** (`src/camtarget.cpp`): the gameplay camera itself flies off with the arrow. The game
+  drives its camera by camera data records (one per situation), each with a target tracker at +0x6D0; the arrow's
+  flight is the only one whose tracker is a ProjectileTargetTracker (type id 0x6FD645BC, from the tracker vtable's
+  slot 8). The plugin watches one of the game's readers of the record in use (exe+0xE884260, in the `.tls` code,
+  found by its bytes; the record at [second argument +0x18]) and leaves the view to the game exactly while that
+  tracker is read (moved `ArrowSide` / `ArrowUp` m in its own frame so the arrow sits in the middle). Only if the
+  reader isn't found: the old guess (the predator aim zoom, then the camera further than 4 m, until back within 3 m),
+  never during a takedown (the game's state 0x15).
 - **Field of view**: the drawn value x `FovScale` / the game's own `FOVScale` (read from `ACOdyssey.ini`).
 - **NoFade**: the game fades the player out when its own camera comes near (character +0xAC); a faded player's
   skeleton stops updating. The plugin sets it back to 1 every frame while the camera is on.
@@ -87,10 +98,14 @@ For players: released on Nexus: [True First Person Camera](https://www.nexusmods
 | `src/camhook.cpp` | Finding and hooking the game's camera copy |
 | `src/character.cpp` | The player's character and its matrix |
 | `src/nearfade.cpp` | Scenery near the camera stays solid (the game's PassParams constant buffer) |
+| `src/gamestates.cpp` | The player's game states (on foot, moving freely, in a dialogue, in water...), asked the game's own way |
+| `src/camtarget.cpp` | What the game's camera follows (the predator arrow) |
+| `src/headhide.cpp` | The head drawn in the shadow pass only |
+| `src/dialoguelight.cpp` | Speaker lights in first-person dialogues |
 | `data/ModMenu/True First Person Camera.ini` | The ACO Mod Menu page (goes to `plugins\ModMenu\`) |
 | `test/testhost.cpp` | The stand-in: a fake character, skeleton and camera copy that loads the `.asi` |
 
-Kit modules (the ACO Mod Kit, copied into `kit\`): log, sigscan, startup, overlay.
+Kit modules (the ACO Mod Kit, copied into `kit\`): log, sigscan, startup, overlay, gamesettings, input, callwatch.
 
 ## Building
 
@@ -109,20 +124,26 @@ into the game, keeping the player's ini. `scripts\make-release.ps1` builds the p
 
 `python test\run-tests.py [folder] [scene ...]` runs every scene (or the ones named) side by side, each in a folder
 of its own with its own ini (written from the table in the script), and prints one OK / FAIL line per scene with
-its checks (all 19 take ~30 s). The folder defaults to `%TEMP%\tfpc-tests`; each scene's output and log stay there.
+its checks (all 30 take ~30 s). The folder defaults to `%TEMP%\tfpc-tests`; each scene's output and log stay there.
 
 `build\Release\HeadCamTest.exe <folder> <seconds> <mode>` (what the script runs) loads
 `<folder>\TrueFirstPersonCamera.asi` into a window with a fake character, skeleton (in the game's layout, with a
 bone list) and camera, runs it and prints `OK` / `FAIL` per check (exit code 0 = passed). Modes: `aim`, `aimgame`,
 `pick`, `zoom`, `hold`, `print` (the head and another bone swap numbers, the bone list says so), `freeze`,
 `aimclear`, `stale`, `fov`, `step`, `arrow` (the predator arrow: its 0.32 aim zoom, then the game's camera
-flies off: the game's view), `airkill` (a narrowed view, the feet falling, the game's camera 6.5 m out, no predator
+flies off with the arrow's camera data record in use: the game's view), `arrownative` (the aiming camera 4.5 m out
+after the shot: first person again when the arrow's record ends), `arrownozoom` (no aim zoom before the arrow),
+`airkill` (a narrowed view, the feet falling, the game's camera 6.5 m out, no predator
 zoom: stays first person), `nolist` (no bone list: the skeleton search takes over), `ride`
 (5 m/s keeps `Forward`, 12 m/s uses `ForwardRide`), `swim` (the head 0.25 m above, then 0.40 m below the feet, with a
 narrower field of view and the game's camera 5.5 m away: the camera stays on the head), `talk` / `talkgame` (a
 dialogue: the game's state on 0.2 s before cuts to narrow lenses, the head turning, the right mouse button held and
 the mouse moved through the stand-in's raw input; first person along the head's front, or the game's shots with
-`DialogueFirstPerson=0`, handed over on the state alone), `talkcut` (the game's routine not found: told by the cut), `fade`
+`DialogueFirstPerson=0`, handed over on the state alone), `talkcut` (the game's routine not found: told by the cut),
+`sneak` / `sneakoff` (a crouched body turning 90 degrees: `SteadyTurns` on and off), `hang` (hanging from a ledge:
+the camera follows the head), `airstep` (a short step down while sneaking: steady turns kept), `takedown` (the
+game's takedown state: the camera on the head), `lookdown` (looking 60 degrees down: on the head), `crouchload` (a
+still, close camera after a load: the view direction is not fooled), `head` (head pieces hidden, then given back), `fade`
 (a real DirectX 11 device: PassParams-like constant buffers written by Map and UpdateSubresource; the fade distance
 must be 0 in the first-person one only, and 2 again after `NoSceneryFade=0`); what each
 one sets up and expects is described at its code. `[Test] PickAfter=<s>` (and `PickPresses=<n>`, 0.5 s apart) in

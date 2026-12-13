@@ -4,7 +4,8 @@
 // while the drawn camera is within 0.5 m of the head, like the game.
 //
 // Usage: HeadCamTest.exe <plugin folder> <seconds> [aim | aimgame | pick | zoom | hold | print | freeze | aimclear |
-//        stale | fov | step | arrow | airkill | ride | swim | talk | talkgame | nolist | fade | sneak | sneakoff | head]
+//        stale | fov | step | arrow | airkill | ride | swim | talk | talkgame | nolist | fade | sneak | sneakoff | hang |
+//        airstep | crouchload | takedown | lookdown | arrownative | arrownozoom | head]
 //        (each mode's setup and checks are described where it is set below)
 // Prints the camera's drawn position at a few moments and "head camera ... OK/FAIL". With "aim" the game "aims" from
 // 16 to 22 s (its field of view drops from 1.0 to 0.8) and the drawn camera must sit on the game's aim line at 20 s
@@ -185,12 +186,15 @@ static void PokeFake(size_t at, const void* v, size_t n) {
     VirtualProtect(kFakeInDialogue, sizeof kFakeInDialogue, old, &old);
     FlushInstructionCache(GetCurrentProcess(), kFakeInDialogue, sizeof kFakeInDialogue);
 }
-// The game's dialogue state (0x4C: the second mask's bit 11) on / off
-static void SetTalkState(bool on) {
-    g_stateObj[0x4C] = on ? 1 : 0;
+// One of the player's game states on / off: the byte the game's state test reads, and its bit in the state list
+static void SetState(int n, bool on) {
+    g_stateObj[n] = on ? 1 : 0;
     uint64_t* m = reinterpret_cast<uint64_t*>(*reinterpret_cast<uint8_t**>(*reinterpret_cast<uint8_t**>(g_stateObj + 0xB00)) + 8);
-    m[1] = on ? m[1] | (1ull << 11) : m[1] & ~(1ull << 11);
+    const int w = n >= 64 ? 1 : 0, b = (n - 1) & 63;  // the game's bit for state n: masks +0x08 / +0x10, bit n-1
+    m[w] = on ? m[w] | (1ull << b) : m[w] & ~(1ull << b);
 }
+// The game's dialogue state (0x4C: the second mask's bit 11) on / off
+static void SetTalkState(bool on) { SetState(0x4C, on); }
 static bool LogHas(const std::wstring& path, const char* text) {
     FILE* f = _wfopen(path.c_str(), L"rb");
     if (!f) return false;
@@ -258,6 +262,25 @@ static volatile bool g_pauseCam = false;
 static uint8_t* volatile g_proxies[8] = {};
 static volatile int g_prepared[8] = {};
 static int g_fadeOnes = 0, g_fadeN = 0;
+// The game's camera-data reader, called before each camera copy with the camera data record in use at +0x18 of its
+// second argument (the record's offset object at +0x5B0, its target tracker at +0x6D0): g_camDataRun (tracker: the
+// player's), or g_camDataArrow (a ProjectileTargetTracker) while the "arrow" scene's camera flies off (18 to 20.6 s).
+// The plugin watches it (HeadCamTest_CameraReader): camtarget.h.
+// The trackers' classes: a vtable whose slot 8 points at the type function, "mov eax, id; ret" (only read, never run)
+static const uint8_t kTypeMainBehavior[6] = {0xB8, 0x47, 0x4C, 0x89, 0x07, 0xC3};  // MainBehaviorTargetTracker
+static const uint8_t kTypeProjectile[6] = {0xB8, 0xBC, 0x45, 0xD6, 0x6F, 0xC3};    // ProjectileTargetTracker
+static const void* g_vtMainBehavior[16] = {};
+static const void* g_vtProjectile[16] = {};
+static uint8_t* g_camDataRun = nullptr;
+static uint8_t* g_camDataArrow = nullptr;
+static uint8_t* g_camArg = nullptr;
+static volatile bool g_arrowFlying = false;
+static volatile uintptr_t g_readerSink = 0;
+extern "C" __declspec(noinline) void FakeCameraReader(void* out, uint8_t* arg) {
+    const uint8_t* rec = *reinterpret_cast<uint8_t* const*>(arg + 0x18);
+    g_readerSink = *reinterpret_cast<const uintptr_t*>(rec + 0x5B0) + reinterpret_cast<uintptr_t>(out);
+}
+extern "C" __declspec(dllexport) uintptr_t HeadCamTest_CameraReader() { return reinterpret_cast<uintptr_t>(&FakeCameraReader); }
 static DWORD WINAPI CameraThread(LPVOID) {
     using Fn = void (*)(void*);
     auto fn = reinterpret_cast<Fn>(static_cast<unsigned char*>(kFakeCamera));
@@ -292,6 +315,10 @@ static DWORD WINAPI CameraThread(LPVOID) {
             c[0x60 / 4] = kRoot[0], c[0x64 / 4] = kRoot[1] - g_farY, c[0x68 / 4] = kRoot[2] + 1.6f;
         }
         if (g_fadeSim) *reinterpret_cast<float*>(g_char + 0xAC) = 0.0f;
+        if (g_camArg) {
+            *reinterpret_cast<uint8_t**>(g_camArg + 0x18) = g_arrowFlying ? g_camDataArrow : g_camDataRun;
+            FakeCameraReader(nullptr, g_camArg);
+        }
         fn(g_cam);
         g_rideRel = reinterpret_cast<float*>(g_cam + 0x90)[1] - reinterpret_cast<float*>(g_char + 0x20)[13];
         g_rideRelZ = reinterpret_cast<float*>(g_cam + 0x90)[2] - reinterpret_cast<float*>(g_char + 0x20)[14];
@@ -410,10 +437,27 @@ int wmain(int argc, wchar_t** argv) {
     // body turns 90 degrees at 9 s while the view stays along +Y. SteadyTurns (sneak): the camera stays where it was.
     // SteadyTurns=0 (sneakoff): it follows the head around the feet.
     const bool sneakOffTest = argc > 3 && _wcsicmp(argv[3], L"sneakoff") == 0;
-    // "hang": as "sneak", but the game says the player is not on foot (state 0x04 off: hanging from a ledge): SteadyTurns
-    // does nothing, the camera follows the head around the feet (as "sneakoff")
+    // "hang": as "sneak", but the game says the player hangs from a ledge (state 0x04 off, 0x0A on): SteadyTurns does
+    // nothing, the camera follows the head around the feet (as "sneakoff"). At 12 s 0x2A goes on (letting go), at 12.5 s
+    // 0x0A / 0x2A off and 0x04 on
     const bool hangTest = argc > 3 && _wcsicmp(argv[3], L"hang") == 0;
-    const bool sneakTest = sneakOffTest || hangTest || (argc > 3 && _wcsicmp(argv[3], L"sneak") == 0);
+    // "airstep" (0.3.2): as "sneak", but from 8.8 to 9.4 s the game says the player is in the air (0x04 off, 0x0F on: a
+    // step down a ledge while crouched) and the head drops to 0.45 m above the feet (a hard landing): SteadyTurns stays
+    // on (the camera where it was at 11 s), and the low head is not taken for swimming (no "swimming:" log line)
+    const bool airStepTest = argc > 3 && _wcsicmp(argv[3], L"airstep") == 0;
+    // "crouchload" (0.3.2): as "sneak", but the game's camera sits still 1.5 m to the LEFT of the feet, looking along +Y
+    // (a still, close camera after loading crouched): the camera looking at the character fits +X better than the true
+    // view +Y. The mod must still take +Y (the game's convention): the camera where it was at 11 s, and the log's check
+    // names +X as the best fit (before 0.3.2 the mod learnt +X and put the camera beside the body)
+    const bool crouchLoadTest = argc > 3 && _wcsicmp(argv[3], L"crouchload") == 0;
+    // "takedown" (0.3.2): as "sneak", but from 8.5 s the game says a takedown (0x05 off, 0x15 0x16 on): SteadyTurns
+    // lets go, the camera follows the head around the feet (as "sneakoff").
+    const bool takedownTest = argc > 3 && _wcsicmp(argv[3], L"takedown") == 0;
+    // "lookdown" (0.3.2): as "sneak", but at 9.5 s the view tilts 60 degrees down (looking at the body): SteadyTurns
+    // eases off, the camera on the head (x 100.0, not SteadyTurns' 100.55).
+    const bool lookDownTest = argc > 3 && _wcsicmp(argv[3], L"lookdown") == 0;
+    const bool sneakTest = sneakOffTest || hangTest || airStepTest || crouchLoadTest || takedownTest || lookDownTest ||
+                           (argc > 3 && _wcsicmp(argv[3], L"sneak") == 0);
     // "head" (0.3.1, HideHead): the character's mesh holder (character +0x158, here the body skeleton's first object with
     // the holder's vtable) wears a head (3 draw records), a body (1) and a helmet (2) piece, recognised by their meshes'
     // file ids; each has one render proxy (vtable exe+0x40CBF68, whose slot 4 is a copy of the game's "drop your drawing"
@@ -428,7 +472,9 @@ int wmain(int argc, wchar_t** argv) {
     // "swim": print setup (bone 37, no swap); from 10 s the head lies 0.25 m above the feet (treading water), the
     // game's field of view 15 % narrower and its camera 5.5 m away (as diving: must not count as aiming or the predator
     // arrow); from 14 s the head 0.40 m below the feet, rising at 1.5 m/s (diving up: ForwardSwim 0.20 and UpSwim 0.08
-    // in the test's ini, and no step smoothing to trail the head); from 18 s still, back on land (1.70 m, 3 m, 1.0)
+    // in the test's ini, and no step smoothing to trail the head); from 18 s still, back on land (1.70 m, 3 m, 1.0).
+    // 0.3.2: the game's states say so too (0x11 in water from 10 s, 0x12 under water from 14 s, 0x04 on foot from 18 s):
+    // swimming is taken from them
     const bool swimTest = argc > 3 && _wcsicmp(argv[3], L"swim") == 0;
     // "talk": print setup (bone 37, no swap); at 17 s (the head's front is learnt by then: 300 frames, ~10 s here) a
     // dialogue: the game's camera cuts to 3 m in front of the player, looking back at them, with a 0.40 lens (the view
@@ -448,7 +494,13 @@ int wmain(int argc, wchar_t** argv) {
     // aimgame + from 18 to 20.6 s the game camera flies off at 12 m/s (the predator arrow), then comes back (2.6 m)
     // (0.1.1: the game zooms to 0.32 - the predator arrow's own aim view - from 16.5 to 17.5 s; only after that view is
     // a far camera handed to the game)
-    const bool arrowTest = argc > 3 && _wcsicmp(argv[3], L"arrow") == 0;
+    // 0.3.2: as "arrow", but the arrow is told only by the game (its camera's target, camtarget.h).
+    // "arrownative": after the arrow the aiming camera stays 4.5 m out (a far aiming preset): first person at once
+    // (the old guess kept the game's view until it came within 3 m: "third person after every predator shot").
+    // "arrownozoom": no predator zoom before the shot: still the game's view (the old guess kept first person).
+    const bool arrowNativeTest = argc > 3 && _wcsicmp(argv[3], L"arrownative") == 0;
+    const bool arrowNoZoomTest = argc > 3 && _wcsicmp(argv[3], L"arrownozoom") == 0;
+    const bool arrowTest = arrowNativeTest || arrowNoZoomTest || (argc > 3 && _wcsicmp(argv[3], L"arrow") == 0);
     // "airkill" (0.1.1): aimgame's narrowed view (0.8, no predator zoom), the feet bobbing fast from 16 to 19 s (a fall),
     // the game's camera 6.5 m out from 18 to 20.6 s (an air assassination): the drawn camera must stay on the head at
     // 18.6 s and at 20.3 s (the feet still for 1.3 s by then: the "not the arrow" decision holds), and at 21.5 s
@@ -461,6 +513,22 @@ int wmain(int argc, wchar_t** argv) {
     const bool bodyTest = pickTest;  // (0.4.0's "body" mode tested the hood learning, removed in 0.1.0)
     auto alloc = [](size_t n) { return static_cast<uint8_t*>(VirtualAlloc(nullptr, n, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)); };
     g_char = alloc(0x2000), g_comp = alloc(0x1000), g_bones = alloc(0x4000), g_cam = alloc(0x1000);
+    {  // the camera-data reader's two records, each with an offset object (numbers from +0x10)
+        g_camDataRun = alloc(0x1000), g_camDataArrow = alloc(0x1000), g_camArg = alloc(0x100);
+        uint8_t* offs = alloc(0x1000);
+        *reinterpret_cast<uint8_t**>(g_camDataRun + 0x5B0) = offs;
+        *reinterpret_cast<uint8_t**>(g_camDataArrow + 0x5B0) = offs + 0x200;
+        g_vtMainBehavior[8] = kTypeMainBehavior, g_vtProjectile[8] = kTypeProjectile;
+        uint8_t* trackers = alloc(0x1000);
+        *reinterpret_cast<const void***>(trackers) = g_vtMainBehavior;
+        *reinterpret_cast<const void***>(trackers + 0x100) = g_vtProjectile;
+        *reinterpret_cast<uint8_t**>(g_camDataRun + 0x6D0) = trackers;
+        *reinterpret_cast<uint8_t**>(g_camDataArrow + 0x6D0) = trackers + 0x100;
+        for (int i = 0; i < 36; ++i) {
+            reinterpret_cast<float*>(offs + 0x10)[i] = i % 3 == 1 ? -4.0f : 0.0f;          // (0, -4, 0)
+            reinterpret_cast<float*>(offs + 0x210)[i] = i % 3 == 1 ? -1.5f : i % 3 ? 0.2f : 0.0f;  // (0, -1.5, 0.2)
+        }
+    }
     {  // the player's game states: one set, state 0x05 on (something always on), 0x4C (dialogue) off
         g_stateObj = alloc(0x1000);
         uint8_t* list = alloc(0x1000);
@@ -470,7 +538,9 @@ int wmain(int argc, wchar_t** argv) {
         *reinterpret_cast<uint8_t**>(g_stateObj + 0xB00) = list;
         *reinterpret_cast<uint32_t*>(g_stateObj + 0xB08) = 1u << 17;
         PokeFake(64, &g_stateObj, 8);
-        g_stateObj[0x04] = hangTest ? 0 : 1;  // on foot (off: hanging from a ledge)
+        SetState(0x04, !hangTest);  // on foot (off: hanging from a ledge)
+        SetState(0x05, !hangTest);  // moving freely (on from the start: the "something always on" state)
+        SetState(0x0A, hangTest);   // hanging / climbing
         // the dialogue's lighting and three light rigs
         g_lighting = alloc(0x1000);
         *reinterpret_cast<uintptr_t**>(g_lighting + 0xB0) = g_litKeys;
@@ -626,6 +696,7 @@ int wmain(int argc, wchar_t** argv) {
     float* cam = reinterpret_cast<float*>(g_cam);
     cam[0x60 / 4] = kRoot[0], cam[0x64 / 4] = kRoot[1] - 3.0f, cam[0x68 / 4] = kRoot[2] + 1.6f, cam[0x6C / 4] = 1.0f;
     cam[0x70 / 4] = 0, cam[0x74 / 4] = 0, cam[0x78 / 4] = 0, cam[0x7C / 4] = 1.0f;  // identity rotation (x,y,z,w)
+    if (crouchLoadTest) cam[0x60 / 4] = kRoot[0] - 1.5f, cam[0x64 / 4] = kRoot[1], cam[0x68 / 4] = kRoot[2] + 1.6f;
     cam[0x80 / 4] = 1.0f;
 
     WNDCLASSW wc{};
@@ -792,13 +863,15 @@ int wmain(int argc, wchar_t** argv) {
         if (arrowTest) {
             const ULONGLONG ms = GetTickCount64() - t0;
             const float* d = reinterpret_cast<float*>(g_cam + 0x90);
+            g_arrowFlying = ms >= 18000 && ms < 20600;  // (the reader's record: the arrow's)
             if (ms >= 18000 && ms < 20600) {
                 cam[0x60 / 4] = kRoot[0], cam[0x64 / 4] = kRoot[1] - 2.0f - 12.0f * (ms - 18000) / 1000.0f;
                 cam[0x68 / 4] = kRoot[2] + 1.6f;
             } else if (ms >= 20600 && !arrowEnd) {
                 arrowEnd = true;
-                cam[0x60 / 4] = kRoot[0], cam[0x64 / 4] = kRoot[1] - 2.0f, cam[0x68 / 4] = kRoot[2] + 1.6f;
-                std::printf("t=20.6s the arrow camera is back near the player\n");
+                cam[0x60 / 4] = kRoot[0], cam[0x64 / 4] = kRoot[1] - (arrowNativeTest ? 4.5f : 2.0f), cam[0x68 / 4] = kRoot[2] + 1.6f;
+                std::printf("t=20.6s the arrow camera is back near the player%s\n",
+                            arrowNativeTest ? ": the aiming camera 4.5 m out (still aiming)" : "");
             }
             if (!arrowMid && ms >= 18600) {
                 arrowMid = true;
@@ -922,6 +995,31 @@ int wmain(int argc, wchar_t** argv) {
                 std::printf("t=8s the body facing the view: drawn camera %.3f %.3f %.3f (on the head: 100.550 200.100 51.700)\n",
                             d[0], d[1], d[2]);
             }
+            if (airStepTest) {  // 8.8 to 9.4 s in the air, the head 1.25 m lower
+                const bool air = ms >= 8800 && ms < 9400;
+                if (air != (g_stateObj[0x0F] != 0)) {
+                    SetState(0x0F, air), SetState(0x04, !air), SetState(0x05, !air);
+                    for (int i = 37; i < 56; ++i)
+                        if (i == 37 || i >= 40) E(bodyC, i)[6] += air ? -1.25f : 1.25f;
+                    std::printf("t=%.1fs %s\n", ms / 1000.0f, air ? "in the air (0x04 off, 0x0F on), the head 0.45 m above the feet"
+                                                               : "on foot again, the head back at 1.70 m");
+                }
+            }
+            if (hangTest && ms >= 12000 && ms < 12500 && !g_stateObj[0x2A]) {  // letting go of the ledge (0x2A on)
+                SetState(0x2A, true);
+                std::printf("t=12s letting go of the ledge (0x2A on)\n");
+            } else if (hangTest && ms >= 12500 && g_stateObj[0x0A]) {  // on foot again
+                SetState(0x2A, false), SetState(0x0A, false), SetState(0x04, true), SetState(0x05, true);
+                std::printf("t=12.5s on foot again (0x0A, 0x2A off, 0x04 on)\n");
+            }
+            if (takedownTest && ms >= 8500 && !g_stateObj[0x15]) {
+                SetState(0x05, false), SetState(0x15, true), SetState(0x16, true);
+                std::printf("t=8.5s a takedown (0x05 off, 0x15 0x16 on)\n");
+            }
+            if (lookDownTest && ms >= 9500 && cam[0x7C / 4] == 1.0f) {  // 60 degrees down about +X: +Y -> (0, 0.5, -0.87)
+                cam[0x70 / 4] = -0.5f, cam[0x7C / 4] = 0.8660254f;
+                std::printf("t=9.5s the view tilts 60 degrees down\n");
+            }
             if (!sneakTurned && ms >= 9000) {  // the body turns 90 degrees left (its front +Y -> -X), the view stays
                 sneakTurned = true;
                 float* m = reinterpret_cast<float*>(g_char + 0x20);
@@ -931,13 +1029,17 @@ int wmain(int argc, wchar_t** argv) {
             if (!sneakAfter && ms >= 11000) {
                 sneakAfter = true;
                 // SteadyTurns: where it was. Off: the head turned around the feet (100, 200.55) + Forward 0.10 along +Y.
-                const bool follows = sneakOffTest || hangTest;
-                const float wx = follows ? 100.0f : 100.55f, wy = follows ? 200.65f : 200.10f;
-                sneakAfterOk = std::fabs(d[0] - wx) < 0.01f && std::fabs(d[1] - wy) < 0.01f && std::fabs(d[2] - 51.70f) < 0.01f;
-                std::printf("t=11s drawn camera %.3f %.3f %.3f (%s: %.3f %.3f 51.700)\n", d[0], d[1], d[2],
-                            sneakOffTest ? "SteadyTurns off, following the head"
-                            : hangTest   ? "not on foot, following the head"
-                                         : "SteadyTurns, where it was", wx, wy);
+                const bool follows = sneakOffTest || hangTest || takedownTest || lookDownTest;
+                // (looking down: Forward 0.10 along the tilted view, 0.05 level and 0.087 down)
+                const float wx = follows ? 100.0f : 100.55f, wy = lookDownTest ? 200.60f : follows ? 200.65f : 200.10f;
+                const float wz = lookDownTest ? 51.613f : 51.70f;
+                sneakAfterOk = std::fabs(d[0] - wx) < 0.01f && std::fabs(d[1] - wy) < 0.01f && std::fabs(d[2] - wz) < 0.01f;
+                std::printf("t=11s drawn camera %.3f %.3f %.3f (%s: %.3f %.3f %.3f)\n", d[0], d[1], d[2],
+                            sneakOffTest   ? "SteadyTurns off, following the head"
+                            : hangTest     ? "not on foot, following the head"
+                            : takedownTest ? "a takedown, following the head"
+                            : lookDownTest ? "looking down, on the head"
+                                           : "SteadyTurns, where it was", wx, wy, wz);
             }
         }
         if (swimTest) {
@@ -948,6 +1050,9 @@ int wmain(int argc, wchar_t** argv) {
                     if (i == 37 || i >= 40) E(bodyC, i)[6] += want - swimSet;
                 swimSet = want;
                 const bool water = want < 1.0f;
+                SetState(0x11, want == 0.25f);   // in water (swimming)
+                SetState(0x12, want == -0.40f);  // under water (diving)
+                SetState(0x04, !water);
                 cam[0x64 / 4] = kRoot[1] - (water ? 5.5f : 3.0f);
                 cam[0x80 / 4] = water ? 0.85f : 1.0f;
                 std::printf("t=%.1fs the head %.2f m above the feet, the game's camera %.1f m away, field of view %.2f\n",
@@ -1219,7 +1324,7 @@ int wmain(int argc, wchar_t** argv) {
         if (aimTest || aimGameTest || holdTest || clearTest || fovTest) {
             const ULONGLONG ms = GetTickCount64() - t0;
             cam[0x80 / 4] = ms >= 16000 && ms < 22000 ? 0.8f : 1.0f;
-            if (arrowTest && ms >= 16500 && ms < 17500) cam[0x80 / 4] = 0.32f;
+            if (arrowTest && !arrowNoZoomTest && ms >= 16500 && ms < 17500) cam[0x80 / 4] = 0.32f;
         }
         MSG msg;
         while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&msg);
@@ -1305,6 +1410,12 @@ int wmain(int argc, wchar_t** argv) {
                     arrowMidOk ? "OK" : "FAIL", arrowFarOk ? "OK" : "FAIL",
                     arrowBackOk ? "OK" : "FAIL");
         ok = ok && arrowMidOk && arrowFarOk && arrowBackOk;
+        Sleep(300);  // the log: told by the game's own camera target (camtarget.h), not guessed
+        const std::wstring logPath = dir + L"\\TrueFirstPersonCamera.log";
+        const bool nativeOk = LogHas(logPath, "camera target: watching the game's camera-data reader") &&
+                              LogHas(logPath, "the predator arrow (the game's camera followed a projectile");
+        std::printf("the arrow told by the game's own camera target (the log) %s\n", nativeOk ? "OK" : "FAIL");
+        ok = ok && nativeOk;
     }
     if (airKillTest) {
         std::printf("an air assassination (far camera, the feet falling, no deep zoom): first person kept %s, still kept "
@@ -1349,8 +1460,25 @@ int wmain(int argc, wchar_t** argv) {
     }
     if (sneakTest) {
         std::printf("the body turning under a still view (%s): on the head before %s, after the turn %s\n",
-                    sneakOffTest ? "SteadyTurns off" : "SteadyTurns", sneakBeforeOk ? "OK" : "FAIL", sneakAfterOk ? "OK" : "FAIL");
+                    sneakOffTest ? "SteadyTurns off" : airStepTest ? "SteadyTurns, a short drop meanwhile"
+                    : takedownTest ? "SteadyTurns, a takedown" : lookDownTest ? "SteadyTurns, looking down" : "SteadyTurns",
+                    sneakBeforeOk ? "OK" : "FAIL", sneakAfterOk ? "OK" : "FAIL");
         ok = sneakBeforeOk && sneakAfterOk;
+        if (crouchLoadTest) {  // the log's check saw the wrong axis fit better, and the mod did not use it
+            Sleep(300);
+            const std::wstring logPath = dir + L"\\TrueFirstPersonCamera.log";
+            const bool checkOk = LogHas(logPath, "the best fit was +X (xyzw)");
+            std::printf("a still camera beside the body: the view kept the game's +Y, the log's check found +X %s\n",
+                        checkOk ? "OK" : "FAIL");
+            ok = ok && checkOk;
+        }
+        if (airStepTest) {  // the low head while in the air is not swimming
+            Sleep(300);
+            const std::wstring logPath = dir + L"\\TrueFirstPersonCamera.log";
+            const bool noSwim = LogHas(logPath, "game states:") && !LogHas(logPath, "swimming:");
+            std::printf("a hard landing is not swimming (no \"swimming:\" log line) %s\n", noSwim ? "OK" : "FAIL");
+            ok = ok && noSwim;
+        }
     }
     if (rideTest) {
         std::printf("riding: on the head %s, running keeps Forward %s, galloping uses ForwardRide %s\n", rideSeen ? "OK" : "FAIL",
