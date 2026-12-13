@@ -21,6 +21,12 @@ bool Install();
 // The game's camera follows the predator arrow: a record with a ProjectileTargetTracker was read within the last
 // kFreshS. 1 yes, 0 no, -1 = can't tell (not watched).
 int ArrowFlying();
+// The game's camera is on the big ship's fast-sailing setup ("Trireme Travel ACD", the camera far behind the ship
+// while sailing at full speed): a record holding its numbers was read within the last kFreshS. 1 yes, 0 no, -1 can't
+// tell (not watched). The record is known by its numbers as the game data ships them (vanilla and Ascension; each
+// set belongs to that one record in the game's data).
+int FastSailing();
+unsigned FastSailReads();
 // Records read so far, and of them the arrow's (for the log)
 unsigned Reads();
 unsigned ArrowReads();

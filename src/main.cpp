@@ -43,6 +43,26 @@ namespace {
 using hc::V3;
 
 // ---- Tuning ----
+// Following the head in high falls (FollowHeadInFalls, experimental, off by default). The take-off (state 0x31) is
+// never followed: the head wobbles +-15 degrees there (sail test 3, 2026-12-13). From 0x32 on, the view joins in only
+// once the head has turned kFallFromDeg (the flip starts ~0.3 s into 0x32 and goes all the way round), fully from
+// kFallFullDeg; small nods before it are left out. It ends on landing: the roll after it is not followed (sail test
+// 4: "didn't feel that good").
+constexpr float kFallFromDeg = 25.0f;
+constexpr float kFallFullDeg = 60.0f;
+constexpr float kFlipOutS = 0.30f;  // afterwards: what is left of the head's turn goes back to the game's view
+// Fast sailing (FastSailFirstPerson): only if the game's own camera setup can't be watched, a camera this far out
+// while on the ship (the game's state) is taken for it (vanilla ~65 m, Ascension ~27 m; the normal sailing camera ~5 m)
+constexpr float kFastSailGuessDist = 15.0f;
+// Fast sailing narrows the game's lens for its far view (0.87 of the usual 0.97: 0.3.2 sail test 4 took it for
+// aiming) and widens it again over ~1 s after. Meanwhile: not aiming, "the usual" lens stays and is drawn, and the
+// "views meet" turn fades out as the game's camera leaves its spot, gone kSailMeetSpan further out (the game's line
+// from far behind is not ours to meet: met 20 m along, it swung the view right as the camera went out, and from 20 m
+// out the meeting point is behind the head). Until the game's lens is back to this part of the usual one, or this long
+// after the setup's last read.
+constexpr float kSailLensBack = 0.99f;
+constexpr float kSailMeetSpan = 2.0f;  // m
+constexpr double kSailLensHoldS = 2.0;
 constexpr float kMaxCamDist = 15.0f;        // a camera further than this from the player is not the gameplay camera
 constexpr float kMaxBoneDist = 3.0f;        // a "bone" further than this from the player's feet is lost
 constexpr float kLookHeight = 1.4f;         // the third-person camera looks at about this height (the log's check)
@@ -220,7 +240,7 @@ constexpr ULONGLONG kIniPollMs = 500;
 constexpr ULONGLONG kStatsMs = 30000;
 constexpr float kInfoX = 12.0f, kInfoY = 12.0f, kInfoSize = 16.0f;  // info box (pixels at 1080 lines)
 constexpr ImU32 kInfoBack = IM_COL32(0, 0, 0, 160), kInfoText = IM_COL32(235, 225, 200, 255);
-constexpr int kIniVersion = 14;
+constexpr int kIniVersion = 15;
 
 struct Settings {
     int toggleKey = VK_F3, nextKey = VK_PRIOR, prevKey = VK_NEXT;
@@ -233,6 +253,8 @@ struct Settings {
     bool aimHold = true, noFade = true, dialogueFirst = false;
     bool noSceneryFade = true;  // scenery near the camera stays solid (nearfade.cpp)
     bool hideHead = true;       // head, hair and headgear not drawn in first person, shadow kept (headhide.cpp)
+    bool followFalls = false;   // FollowHeadInFalls (experimental): the view turns with the head in a high fall's flip
+    bool fastSail = true;       // FastSailFirstPerson: first person in the big ship's fast sailing
     bool steadyTurns = true;    // changing direction (sneaking) doesn't swing the camera around the hips (kSteadyMinView)
     int steadyKey = 0;          // [Test] SteadyTurnsKey: switches SteadyTurns on / off (game test only)
     int headPasses = 0;         // [Test] HeadPasses: the pass bits taken from the head pieces (0 = all but the shadow)
@@ -247,7 +269,7 @@ const wchar_t kDefaultIni[] =
     L"; (and this file, TrueFirstPersonCamera.log and ModMenu\\True First Person Camera.ini).\r\n"
     L"; Changes here work at once while the game runs (or use the ACO Mod Menu: End).\r\n"
     L"[HeadCam]\r\n"
-    L"IniVersion=14\r\n"
+    L"IniVersion=15\r\n"
     L"; Key that switches the first-person camera on and off.\r\n"
     L"ToggleKey=F3\r\n"
     L"; 1 = the first-person camera is on from the start.\r\n"
@@ -285,6 +307,13 @@ const wchar_t kDefaultIni[] =
     L"; 1 = changing direction (most of all sneaking, where your head is far in front of your hips) doesn't swing the\r\n"
     L"; camera around: it stays in front of your body along where you look. 0 = it follows the head exactly.\r\n"
     L"SteadyTurns=1\r\n"
+    L"; 1 = when you sail your ship at full speed (Space), the camera stays at your head. 0 = the game moves its\r\n"
+    L"; camera far behind the ship, as without the mod.\r\n"
+    L"FastSailFirstPerson=1\r\n"
+    L"; Experimental. 1 = when you jump from a tall place, the view turns with your head through the mid-air flip and\r\n"
+    L"; goes back to your own view as you land (the take-off and the landing roll are not followed). 0 = your view\r\n"
+    L"; stays your own.\r\n"
+    L"FollowHeadInFalls=0\r\n"
     L"; Experimental. 1 = dialogues stay in first person: you look where your character looks, level (the game itself\r\n"
     L"; says when you are in a dialogue).\r\n"
     L"; 0 = the game's own dialogue camera, as without the mod.\r\n"
@@ -409,7 +438,7 @@ void MigrateIni(int from) {
                                            L"Forward", L"ForwardSlow", L"ForwardRide", L"ForwardSwim", L"UpSwim", L"Up", L"Side", L"FollowHead", L"Lead",
                                            L"AimShift", L"AimDistance", L"PreferBones", L"ShowInfo", L"StartOn",
                                            L"AimGameCamera", L"UseBodyHead", L"AimBack", L"AimSmooth", L"AimZoom",
-                                           L"ZoomSmooth", L"AimHold", L"NoFade", L"NoSceneryFade", L"HideHead", L"SteadyTurns", L"FovScale", L"StepSmooth", L"ArrowSide", L"ArrowUp",
+                                           L"ZoomSmooth", L"AimHold", L"NoFade", L"NoSceneryFade", L"HideHead", L"SteadyTurns", L"FastSailFirstPerson", L"FollowHeadInFalls", L"FovScale", L"StepSmooth", L"ArrowSide", L"ArrowUp",
                                            L"AimTurnSmooth", L"DialogueFirstPerson", L"DialogueMouseLook", L"DialogueLookKey",
                                            L"BoneId"};
     std::vector<std::pair<std::wstring, std::wstring>> vals;
@@ -440,7 +469,8 @@ void MigrateIni(int from) {
                                                                                                                     : from < 9 ? L".bak-0.1.0-v8"
                                                                                                                     : from < 10 ? L".bak-0.1.1"
                                                                                                                     : from < 11 ? L".bak-0.2.0"
-                                                                                                                    : from < 12 ? L".bak-0.3.0" : L".bak-0.3.1-test";
+                                                                                                                    : from < 12 ? L".bak-0.3.0"
+                                                                                                                    : from < 14 ? L".bak-0.3.1-test" : L".bak-0.3.1";
     CopyFileW(g_ini.c_str(), (g_ini + bak).c_str(), FALSE);
     std::vector<wchar_t> test(32768, 0);
     const DWORD testLen = GetPrivateProfileSectionW(L"Test", test.data(), static_cast<DWORD>(test.size()), g_ini.c_str());
@@ -491,6 +521,8 @@ void LoadSettings(bool startup) {
     s.noSceneryFade = _wtoi(IniStr(L"NoSceneryFade", L"1").c_str()) != 0;
     s.hideHead = _wtoi(IniStr(L"HideHead", L"1").c_str()) != 0;
     s.steadyTurns = _wtoi(IniStr(L"SteadyTurns", L"1").c_str()) != 0;
+    s.followFalls = _wtoi(IniStr(L"FollowHeadInFalls", L"0").c_str()) != 0;
+    s.fastSail = _wtoi(IniStr(L"FastSailFirstPerson", L"1").c_str()) != 0;
     {
         wchar_t k[32] = {};
         GetPrivateProfileStringW(L"Test", L"SteadyTurnsKey", L"", k, 32, g_ini.c_str());  // (test only: never written)
@@ -723,6 +755,16 @@ double g_offSum[3] = {}, g_offAimSum[3] = {};
 double g_lagSum[3] = {}, g_lagStep[3] = {};
 int g_lagN[3] = {};
 std::atomic<bool> g_follow{false};
+std::atomic<bool> g_followFalls{false};        // FollowHeadInFalls
+std::atomic<unsigned> g_fallsFollowed{0}, g_fallFrames{0};
+std::atomic<float> g_fallMaxDeg{0};             // the largest head turn followed (degrees, since the last stats)
+std::atomic<bool> g_fastSailFp{true};          // FastSailFirstPerson
+std::atomic<unsigned> g_fastSailFrames{0}, g_fastSailGuessed{0};
+std::atomic<int> g_fastSailSeen{0};             // 1 told by the game's camera setup, 2 guessed (log once each)
+std::atomic<bool> g_sailLens{false};            // fast sailing's lens (kSailLensBack): not aiming, the usual lens drawn
+std::atomic<float> g_sailD0{0.0f};              // the game's camera's distance as fast sailing started (kSailMeetSpan)
+double g_sailLensT = 0, g_sailLensStartT = 0;   // (under g_camBusy) the last frame fast sailing was told; its start
+float g_sailPitchLo = 0, g_sailPitchHi = 0, g_sailPitchBefore = 0, g_lastPitch = 0;  // the game's view pitch (log)
 std::atomic<bool> g_steady{true};              // SteadyTurns (the test key flips it without touching the ini)
 std::atomic<float> g_steadyShiftMax{0.0f};     // m: the largest correction SteadyTurns made (stats, every 30 s)
 std::atomic<unsigned> g_steadyFrames{0};       // frames it moved the camera more than 1 cm (stats)
@@ -791,6 +833,60 @@ bool Arc(V3 a, V3 b, Q& out) {
     out = {c.x / l, c.y / l, c.z / l, w / l};
     return true;
 }
+
+Q Conj(Q a) { return {-a.x, -a.y, -a.z, a.w}; }
+Q Norm(Q a) {
+    const float l = std::sqrt(a.x * a.x + a.y * a.y + a.z * a.z + a.w * a.w);
+    return l > 1e-6f ? Q{a.x / l, a.y / l, a.z / l, a.w / l} : Q{};
+}
+// The turn by angle(a) x k about the same axis (k 0..1: none .. all of it)
+Q Part(Q a, float k) {
+    if (a.w < 0) a = {-a.x, -a.y, -a.z, -a.w};
+    const float s = std::sqrt(a.x * a.x + a.y * a.y + a.z * a.z);
+    if (s < 1e-6f) return {};
+    const float half = std::atan2(s, a.w) * k;
+    const float f = std::sin(half) / s;
+    return {a.x * f, a.y * f, a.z * f, std::cos(half)};
+}
+float AngleDeg(Q a) { return 2.0f * std::atan2(std::sqrt(a.x * a.x + a.y * a.y + a.z * a.z), std::fabs(a.w)) * 57.29578f; }
+// The character matrix's rotation (its rows are the model's axes in the world) as a quaternion
+Q MatQ(const float* m) {
+    V3 a{m[0], m[1], m[2]}, b{m[4], m[5], m[6]}, c{m[8], m[9], m[10]};
+    const float la = hc::Len(a), lb = hc::Len(b), lc = hc::Len(c);
+    if (la < 1e-4f || lb < 1e-4f || lc < 1e-4f) return {};
+    a = a * (1.0f / la), b = b * (1.0f / lb), c = c * (1.0f / lc);
+    // R's columns are a, b, c (a world direction = a x + b y + c z)
+    const float r00 = a.x, r10 = a.y, r20 = a.z, r01 = b.x, r11 = b.y, r21 = b.z, r02 = c.x, r12 = c.y, r22 = c.z;
+    const float tr = r00 + r11 + r22;
+    Q q;
+    if (tr > 0) {
+        const float s = std::sqrt(tr + 1.0f) * 2.0f;
+        q = {(r21 - r12) / s, (r02 - r20) / s, (r10 - r01) / s, 0.25f * s};
+    } else if (r00 > r11 && r00 > r22) {
+        const float s = std::sqrt(1.0f + r00 - r11 - r22) * 2.0f;
+        q = {0.25f * s, (r01 + r10) / s, (r02 + r20) / s, (r21 - r12) / s};
+    } else if (r11 > r22) {
+        const float s = std::sqrt(1.0f + r11 - r00 - r22) * 2.0f;
+        q = {(r01 + r10) / s, 0.25f * s, (r12 + r21) / s, (r02 - r20) / s};
+    } else {
+        const float s = std::sqrt(1.0f + r22 - r00 - r11) * 2.0f;
+        q = {(r02 + r20) / s, (r12 + r21) / s, 0.25f * s, (r10 - r01) / s};
+    }
+    return Norm(q);
+}
+
+// High falls (camera thread): while the game's later high-fall state is on (0x32, until landing), the head's turn since
+// 0x32 began.
+struct FallFollow {
+    bool on = false;
+    double startT = 0, endT = -1;
+    Q ref{};          // the head's rotation (world) when 0x32 began
+    Q delta{};        // its turn since then (world), the last one known
+    float w = 0;      // how much of the turn is shown now (0..1)
+    float endW = 0;   // the weight when the fall ended (blending out from there, the turn kept as it was)
+    float maxDeg = 0;
+};
+FallFollow g_fall;
 
 // Rotates unit axis a (0..5 = +X -X +Y -Y +Z -Z) by quaternion q, read as x,y,z,w (layout 0) or w,x,y,z (layout 1).
 V3 Axis(const float* q, int which) {
@@ -1191,7 +1287,32 @@ void OnCamera(uintptr_t cam, float* pos, float* quat, float* fovOut) {
     const V3 root{m[12], m[13], m[14]};
     const V3 p{pos[0], pos[1], pos[2]};
     const float d = hc::Len(p - root);
-    if (!(d < kMaxCamDist)) {  // menus, the map, far cameras: left alone - except the predator arrow's view
+    // The big ship's fast sailing: the game's camera goes far behind the ship. With FastSailFirstPerson the head camera
+    // stays (the game's own camera setup tells; only if it can't be watched, a far camera while on the ship)
+    bool fastSail = false;
+    // (its lens and the "views meet" turn: kSailLensBack - with the setting off too, for the moment before the game's
+    // camera is far)
+    const int told = camtarget::FastSailing();
+    if (g_fastSailFp.load(std::memory_order_relaxed) && !(d < kMaxCamDist)) {
+        if (told == 1) {
+            fastSail = true;
+            if (g_fastSailSeen.exchange(1) != 1)
+                LOG("fast sailing: the game's camera is on its fast-sailing setup (Trireme Travel), %.1f m out: first "
+                    "person kept", d);
+        } else if (told < 0 && gamestates::Has(ch, gamestates::kOnShip) > 0 && d >= kFastSailGuessDist) {
+            fastSail = true;
+            g_fastSailGuessed.fetch_add(1, std::memory_order_relaxed);
+            if (g_fastSailSeen.exchange(2) != 2)
+                LOG("fast sailing (guessed: the game's camera setup can't be watched): on the ship with the game's camera "
+                    "%.1f m out: first person kept", d);
+        } else if (told == 0 && gamestates::Has(ch, gamestates::kOnShip) > 0 && g_fastSailSeen.exchange(3) == 0) {
+            LOG("fast sailing? on the ship with the game's camera %.1f m out, but its fast-sailing setup was not read: left to "
+                "the game", d);
+        }
+        if (fastSail) g_fastSailFrames.fetch_add(1, std::memory_order_relaxed);
+    }
+    const bool sailNow = told == 1 || fastSail;  // (the setup is read from its first frame: the camera still close)
+    if (!(d < kMaxCamDist) && !fastSail) {  // menus, the map, far cameras: left alone - except the predator arrow's view
         if (g_handedBack.load(std::memory_order_relaxed) && g_headOn.load(std::memory_order_relaxed)) {
             if (QpcNow() - g_handBackT.load(std::memory_order_relaxed) < kHandBackMax) ArrowView(pos, p, quat);
             else g_handedBack.store(false, std::memory_order_relaxed);
@@ -1388,9 +1509,35 @@ void OnCamera(uintptr_t cam, float* pos, float* quat, float* fovOut) {
                 }
                 g_talking.store(talking, std::memory_order_relaxed);
             }
-            const bool aiming = !swimming && !talking && fov < base * (1.0f - kAimFovDrop);
+            // Fast sailing's lens (kSailLensBack)
+            bool sailLens = g_sailLens.load(std::memory_order_relaxed);
+            {
+                const double tq = QpcNow();
+                const int ax = g_axis.load(std::memory_order_relaxed);
+                const float pitch = ax >= 0 ? std::asin(std::clamp(Axis(quat, ax).z, -1.0f, 1.0f)) * 57.29578f : 0.0f;
+                if (sailNow) {
+                    if (!sailLens) {
+                        g_sailLensStartT = tq, g_sailPitchBefore = g_lastPitch, g_sailPitchLo = g_sailPitchHi = pitch;
+                        g_sailD0.store(d, std::memory_order_relaxed);
+                        LOG("fast sailing started (the game's camera setup, %.1f m out): not aiming, the usual lens kept "
+                            "(the game's %.3f, usual %.3f); the game's view pitch %.0f degrees just before",
+                            d, fov, base, g_lastPitch);
+                    }
+                    sailLens = true, g_sailLensT = tq;
+                    g_sailPitchLo = std::min(g_sailPitchLo, pitch), g_sailPitchHi = std::max(g_sailPitchHi, pitch);
+                } else if (sailLens && (tq - g_sailLensT >= kSailLensHoldS || fov >= base * kSailLensBack)) {
+                    sailLens = false;
+                    LOG("fast sailing over after %.1f s (the game's lens %.3f, usual %.3f, %.1f s after the setup's last "
+                        "read): the game's view pitch %.0f to %.0f degrees meanwhile (%.0f before, %.0f now)",
+                        g_sailLensT - g_sailLensStartT, fov, base, tq - g_sailLensT, g_sailPitchLo, g_sailPitchHi,
+                        g_sailPitchBefore, pitch);
+                }
+                if (!sailLens) g_lastPitch = pitch;
+                g_sailLens.store(sailLens, std::memory_order_relaxed);
+            }
+            const bool aiming = !swimming && !talking && !sailLens && fov < base * (1.0f - kAimFovDrop);
             if (aiming && fov < base * kArrowZoom) g_arrowZoomT.store(QpcNow(), std::memory_order_relaxed);
-            if (!aiming && !swimming && !talking && dt > 0)
+            if (!aiming && !swimming && !talking && !sailLens && dt > 0)
                 base += (fov - base) * std::min(1.0f, dt / (fov > base ? kFovUpTau : kFovDownTau));
             g_fovBase.store(base, std::memory_order_relaxed);
             g_fov.store(fov, std::memory_order_relaxed);
@@ -1573,6 +1720,47 @@ void OnCamera(uintptr_t cam, float* pos, float* quat, float* fovOut) {
                 g_cmpSum += dd, g_cmpMax = std::max(g_cmpMax, dd), ++g_cmpN;
                 g_statBusy.clear(std::memory_order_release);
             }
+        }
+    }
+    // High falls (FollowHeadInFalls, experimental): the view turns with the head, on top of the game's view: the
+    // head's turn since 0x32 began (world), once it is a real turn (kFallFromDeg). The flip ends about where it began,
+    // so letting go on landing (kFlipOutS) only takes back what is left of it.
+    Q fallD{};
+    float fallW = 0.0f;
+    if (g_followFalls.load(std::memory_order_relaxed)) {
+        const double tf = QpcNow();
+        const bool fall = gamestates::Has(ch, gamestates::kHighFallLate) > 0;
+        const bool canFollow = fromBody && ti.haveQ && !g_talking.load(std::memory_order_relaxed) &&
+                               !g_aiming.load(std::memory_order_relaxed);
+        const Q headW = canFollow ? Mul(MatQ(m), Norm(Q{ti.q[0], ti.q[1], ti.q[2], ti.q[3]})) : Q{};
+        float w = 0.0f;
+        if (fall && !g_fall.on && canFollow) {
+            g_fall = FallFollow{};
+            g_fall.on = true, g_fall.startT = tf, g_fall.ref = headW;
+            g_fallsFollowed.fetch_add(1, std::memory_order_relaxed);
+            LOG("high fall: the view follows the head's turns from here (the game's state 0x32)");
+        } else if (g_fall.on && !fall) {
+            g_fall.on = false, g_fall.endT = tf, g_fall.endW = g_fall.w;
+            LOG("high fall over after %.2f s (%s): the head turned up to %.0f degrees, %.0f shown now (given back over %.2f s)",
+                tf - g_fall.startT, gamestates::Has(ch, gamestates::kLanding) > 0 ? "landed" : "no longer falling", g_fall.maxDeg,
+                AngleDeg(g_fall.delta) * g_fall.w, kFlipOutS);
+        }
+        if (g_fall.on) {
+            if (canFollow) {
+                g_fall.delta = Norm(Mul(headW, Conj(g_fall.ref)));
+                g_fall.maxDeg = std::max(g_fall.maxDeg, AngleDeg(g_fall.delta));
+                if (g_fall.maxDeg > g_fallMaxDeg.load(std::memory_order_relaxed)) g_fallMaxDeg.store(g_fall.maxDeg, std::memory_order_relaxed);
+            }
+            w = std::clamp((g_fall.maxDeg - kFallFromDeg) / (kFallFullDeg - kFallFromDeg), 0.0f, 1.0f);
+            g_fall.w = w;
+        } else if (g_fall.endT >= 0) {  // (the turn as it was when the fall ended: the landing roll is not followed)
+            w = g_fall.endW * std::max(0.0f, 1.0f - static_cast<float>((tf - g_fall.endT) / kFlipOutS));
+            if (w <= 0.0f) g_fall.endT = -1;
+        }
+        if (w > 0.0f) {
+            fallW = w * w * (3.0f - 2.0f * w);
+            fallD = Part(g_fall.delta, fallW);
+            g_fallFrames.fetch_add(1, std::memory_order_relaxed);
         }
     }
     // Dialogues in first person: the view looks where the head looks (its front, learnt while playing), smoothed;
@@ -1770,7 +1958,8 @@ void OnCamera(uintptr_t cam, float* pos, float* quat, float* fovOut) {
         }
         SmoothState& st = g_ss;
         bool early = st.early;
-        if (g_swimming.load(std::memory_order_relaxed) || talking) early = false;  // (diving, dialogue lenses)
+        if (g_swimming.load(std::memory_order_relaxed) || talking || g_sailLens.load(std::memory_order_relaxed))
+            early = false;  // (diving, dialogue lenses, fast sailing's lens)
         else if (usual > 0 && fovNow > 0) early = early ? fovNow < usual * kEarlyOff : fovNow < usual * kEarlyOn;
         const bool event = button != st.button || early != st.early || aimingNow != st.aimingSeen;
         st.button = button, st.early = early, st.aimingSeen = aimingNow;
@@ -1943,7 +2132,10 @@ void OnCamera(uintptr_t cam, float* pos, float* quat, float* fovOut) {
         }
     }
     const float aim = g_aim.load(std::memory_order_relaxed);
-    const float convW = g_convW.load(std::memory_order_relaxed) * (1.0f - talkW);
+    // (fast sailing: faded out as the game's camera goes out, kSailMeetSpan; none at all while it is far)
+    float convW = fastSail ? 0.0f : g_convW.load(std::memory_order_relaxed) * (1.0f - talkW);
+    if (g_sailLens.load(std::memory_order_relaxed))
+        convW *= std::clamp((g_sailD0.load(std::memory_order_relaxed) + kSailMeetSpan - d) / kSailMeetSpan, 0.0f, 1.0f);
     // (0.7.1 test: it was dropped the first aiming frame - a sudden ~0.8 degree turn - now it fades out with convW)
     if (aim > 0.5f && axis >= 0 && convW > 0.001f) {
         V3 want = (p + view * aim) - out;
@@ -2000,7 +2192,8 @@ void OnCamera(uintptr_t cam, float* pos, float* quat, float* fovOut) {
         st.q[0] = shown.x, st.q[1] = shown.y, st.q[2] = shown.z, st.q[3] = shown.w;
         st.haveQ = true, st.qCam = cam;
         g_smoothBusy.clear(std::memory_order_release);
-        WriteQ(quat, layout, shown);
+        // a high fall: the head's turn on top (world), never in a dialogue's view
+        WriteQ(quat, layout, fallW > 0.001f && talkW <= 0.001f ? Norm(Mul(fallD, shown)) : shown);
     }
     pos[0] = out.x, pos[1] = out.y, pos[2] = out.z;
     g_overrides.fetch_add(1, std::memory_order_relaxed);
@@ -2012,6 +2205,8 @@ void OnCamera(uintptr_t cam, float* pos, float* quat, float* fovOut) {
         const float usual = g_fovBase.load(std::memory_order_relaxed), keep = g_aimZoom.load(std::memory_order_relaxed);
         float want = *fovOut;
         if (talking && usual > 0) want = usual;  // dialogues: the usual view, not the dialogue camera's lens
+        else if (g_sailLens.load(std::memory_order_relaxed) && usual > 0)  // fast sailing: not its far view's narrower lens
+            want = std::max(want, usual);
         else if (usual > 0 && want < usual && !g_swimming.load(std::memory_order_relaxed))  // (diving: the game's own)
             want = usual + (want - usual) * keep;
         // Our field of view instead of the game's: the game's value already carries its own FOVScale
@@ -2212,6 +2407,8 @@ void ApplySettings() {
     g_aim.store(g_cfg.aim);
     g_follow.store(g_cfg.followHead);
     g_steady.store(g_cfg.steadyTurns);
+    g_followFalls.store(g_cfg.followFalls);
+    g_fastSailFp.store(g_cfg.fastSail);
     g_aimGame.store(g_cfg.aimGame);
     g_aimBack.store(g_cfg.aimBack);
     g_aimSmooth.store(g_cfg.aimSmooth);
@@ -2762,6 +2959,12 @@ DWORD WINAPI Worker(LPVOID) {
                 (c - lastCalls) / s, (o - lastOver) / s, (h - lastHeld) / s, (a - lastAimed) / s,
                 reinterpret_cast<void*>(g_gameCam.load()), g_camDist.load(), g_lostCount.load());
             const bool drewFirst = o != lastOver;  // first person was drawn in this period
+            if (const unsigned ff = g_fallFrames.exchange(0); ff)
+                LOG("stats: high falls: the view followed the head in %u frames (%u falls so far; the head turned up to %.0f degrees)",
+                    ff, g_fallsFollowed.load(), g_fallMaxDeg.exchange(0.0f));
+            if (const unsigned fs = g_fastSailFrames.exchange(0); fs)
+                LOG("stats: fast sailing in first person %u frames (%u of them guessed; the game's fast-sailing setup read %u "
+                    "times so far)", fs, g_fastSailGuessed.exchange(0), camtarget::FastSailReads());
             if (const unsigned sf = g_steadyFrames.exchange(0); sf)
                 LOG("stats: steady turns moved the camera in %u frames (most %.1f cm)", sf, g_steadyShiftMax.exchange(0.0f) * 100.0f);
             if (const unsigned so = g_steadyOffFoot.exchange(0); so)

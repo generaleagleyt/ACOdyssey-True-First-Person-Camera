@@ -77,6 +77,20 @@ For players: released on Nexus: [True First Person Camera](https://www.nexusmods
   tracker is read (moved `ArrowSide` / `ArrowUp` m in its own frame so the arrow sits in the middle). Only if the
   reader isn't found: the old guess (the predator aim zoom, then the camera further than 4 m, until back within 3 m),
   never during a takedown (the game's state 0x15).
+- **Fast sailing** (`FastSailFirstPerson`): the big ship's full speed puts the game's camera on its "Trireme Travel
+  ACD" record, 27-65 m behind the ship. The same reader (`src/camtarget.cpp`) knows that record by its offset
+  numbers (the object at +0x5B0, 36 floats from +0x10) as the game data ships them, unmodded and with Ascension:
+  each set belongs to that record only. While it is read the head camera stays on although the game's camera is
+  past 15 m, and from its first read (with the setting off too) the game's narrower lens for that view (~90 % of
+  the usual) is not aiming, the usual lens is drawn, and the turn that meets the game's aim line fades out over the
+  game's camera's first 2 m outwards (meeting a line from far behind swings the view); all until the game's lens
+  is back. Only if the reader isn't found: on the ship (the game's state 0x53) with the game's camera past 15 m.
+- **High falls** (`FollowHeadInFalls`, experimental, off by default): a jump from a tall place is the game's state
+  0x31 (the take-off, ~0.75 s), then 0x32 until the landing; the mid-air flip comes in 0x32. From 0x32 on the
+  view turns with the head bone's turn since 0x32 began (in the world, on top of the game's view, so the mouse still
+  looks around), joining in once the head has turned 25 degrees (fully from 60), so the nods before the flip are
+  left out. On landing what is left of the turn goes back over 0.3 s; the take-off and the landing roll are not
+  followed.
 - **Field of view**: the drawn value x `FovScale` / the game's own `FOVScale` (read from `ACOdyssey.ini`).
 - **NoFade**: the game fades the player out when its own camera comes near (character +0xAC); a faded player's
   skeleton stops updating. The plugin sets it back to 1 every frame while the camera is on.
@@ -98,8 +112,8 @@ For players: released on Nexus: [True First Person Camera](https://www.nexusmods
 | `src/camhook.cpp` | Finding and hooking the game's camera copy |
 | `src/character.cpp` | The player's character and its matrix |
 | `src/nearfade.cpp` | Scenery near the camera stays solid (the game's PassParams constant buffer) |
-| `src/gamestates.cpp` | The player's game states (on foot, moving freely, in a dialogue, in water...), asked the game's own way |
-| `src/camtarget.cpp` | What the game's camera follows (the predator arrow) |
+| `src/gamestates.cpp` | The player's game states (on foot, moving freely, in a dialogue, in water, a high fall, on the ship...), asked the game's own way |
+| `src/camtarget.cpp` | Which camera setup the game uses (the predator arrow, fast sailing) |
 | `src/headhide.cpp` | The head drawn in the shadow pass only |
 | `src/dialoguelight.cpp` | Speaker lights in first-person dialogues |
 | `data/ModMenu/True First Person Camera.ini` | The ACO Mod Menu page (goes to `plugins\ModMenu\`) |
@@ -124,7 +138,7 @@ into the game, keeping the player's ini. `scripts\make-release.ps1` builds the p
 
 `python test\run-tests.py [folder] [scene ...]` runs every scene (or the ones named) side by side, each in a folder
 of its own with its own ini (written from the table in the script), and prints one OK / FAIL line per scene with
-its checks (all 30 take ~30 s). The folder defaults to `%TEMP%\tfpc-tests`; each scene's output and log stay there.
+its checks (all 35 take ~30 s). The folder defaults to `%TEMP%\tfpc-tests`; each scene's output and log stay there.
 
 `build\Release\HeadCamTest.exe <folder> <seconds> <mode>` (what the script runs) loads
 `<folder>\TrueFirstPersonCamera.asi` into a window with a fake character, skeleton (in the game's layout, with a
@@ -143,7 +157,11 @@ the mouse moved through the stand-in's raw input; first person along the head's 
 `sneak` / `sneakoff` (a crouched body turning 90 degrees: `SteadyTurns` on and off), `hang` (hanging from a ledge:
 the camera follows the head), `airstep` (a short step down while sneaking: steady turns kept), `takedown` (the
 game's takedown state: the camera on the head), `lookdown` (looking 60 degrees down: on the head), `crouchload` (a
-still, close camera after a load: the view direction is not fooled), `head` (head pieces hidden, then given back), `fade`
+still, close camera after a load: the view direction is not fooled), `fastsail` / `fastsailoff` (on the big ship,
+the game's camera going out to the fast-sailing record 27 m behind with its narrower lens and back: first person
+kept, not aiming, no swing; with the setting off the game's far view), `flip` / `flipoff` / `jumphead` (a high
+fall's take-off, flip and landing roll: only the flip is followed, and only with the setting on; a plain jump never),
+`head` (head pieces hidden, then given back), `fade`
 (a real DirectX 11 device: PassParams-like constant buffers written by Map and UpdateSubresource; the fade distance
 must be 0 in the first-person one only, and 2 again after `NoSceneryFade=0`); what each
 one sets up and expects is described at its code. `[Test] PickAfter=<s>` (and `PickPresses=<n>`, 0.5 s apart) in

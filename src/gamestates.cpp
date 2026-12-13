@@ -147,6 +147,8 @@ void Describe(const uint64_t mask[2], char* out, size_t outSize) {
                            : s == kFreeMove   ? " (moving freely)"
                            : s == kLanding    ? " (landing)"
                            : s == kTakedown   ? " (takedown)"
+                           : s == kHighFall   ? " (high fall)"
+                           : s == kHighFallLate ? " (high fall, later)"
                                               : "";
         len += std::snprintf(out + len, outSize - len, "%s0x%02X%s", len ? " " : "", s, name);
     };

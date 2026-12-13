@@ -275,6 +275,8 @@ static uint8_t* g_camDataRun = nullptr;
 static uint8_t* g_camDataArrow = nullptr;
 static uint8_t* g_camArg = nullptr;
 static volatile bool g_arrowFlying = false;
+static uint8_t* g_camDataSail = nullptr;  // the big ship's fast-sailing record ("Trireme Travel ACD", Ascension's numbers)
+static volatile bool g_fastSailing = false;
 static volatile uintptr_t g_readerSink = 0;
 extern "C" __declspec(noinline) void FakeCameraReader(void* out, uint8_t* arg) {
     const uint8_t* rec = *reinterpret_cast<uint8_t* const*>(arg + 0x18);
@@ -316,7 +318,7 @@ static DWORD WINAPI CameraThread(LPVOID) {
         }
         if (g_fadeSim) *reinterpret_cast<float*>(g_char + 0xAC) = 0.0f;
         if (g_camArg) {
-            *reinterpret_cast<uint8_t**>(g_camArg + 0x18) = g_arrowFlying ? g_camDataArrow : g_camDataRun;
+            *reinterpret_cast<uint8_t**>(g_camArg + 0x18) = g_fastSailing ? g_camDataSail : g_arrowFlying ? g_camDataArrow : g_camDataRun;
             FakeCameraReader(nullptr, g_camArg);
         }
         fn(g_cam);
@@ -456,6 +458,30 @@ int wmain(int argc, wchar_t** argv) {
     // "lookdown" (0.3.2): as "sneak", but at 9.5 s the view tilts 60 degrees down (looking at the body): SteadyTurns
     // eases off, the camera on the head (x 100.0, not SteadyTurns' 100.55).
     const bool lookDownTest = argc > 3 && _wcsicmp(argv[3], L"lookdown") == 0;
+    // "flip" (experimental, FollowHeadInFalls): at 8.5 s a high fall (0x04 0x05 off, 0x0F 0x31 on; 0x32 from 9 s). From
+    // 8.6 to 8.9 s the head pitches 40 degrees down in the take-off (0x31): not followed (the view ahead at 8.8 s).
+    // From 9.2 to 9.8 s the head pitches 90 degrees nose down (the flip): the drawn view looks down at 9.5 s. Landing
+    // at 10 s (0x04 0x3F); 10.3 to 10.8 s the head pitches down again (the landing roll): not followed (ahead at 10.6
+    // s). 11 s moving freely (0x05): at 12 s the drawn view is the game's again. "flipoff": the same with the setting
+    // as it comes (off): never followed. "jumphead": the setting on, a plain jump (0x03 0x0F, no 0x31 / 0x32): never
+    // followed.
+    const bool flipOffTest = argc > 3 && _wcsicmp(argv[3], L"flipoff") == 0;
+    const bool flipTest = flipOffTest || (argc > 3 && _wcsicmp(argv[3], L"flip") == 0);
+    const bool flipFollows = flipTest && !flipOffTest;
+    int takeStep = 0;
+    bool flipTakeOffOk = false;
+    const bool jumpHeadTest = argc > 3 && _wcsicmp(argv[3], L"jumphead") == 0;
+    int flipStep = 0;
+    bool flipOnHeadOk = false, flipMidOk = false, flipRollOk = false, flipAfterOk = false;
+    // "fastsail" (experimental, FastSailFirstPerson): at 8 s the player is on the big ship (0x04 0x05 off, 0x23 0x25 0x53
+    // on); 9 to 11 s fast sailing: the reader's record is "Trireme Travel ACD" and the game's camera 27 m behind, 8 m up.
+    // At 10 s the drawn camera must be on the head looking along the game's view (no aim-line turn); 12 s normal again.
+    // "fastsailoff": FastSailFirstPerson=0: at 10 s the drawn camera is the game's (left alone).
+    const bool fastSailOffTest = argc > 3 && _wcsicmp(argv[3], L"fastsailoff") == 0;
+    const bool fastSailTest = fastSailOffTest || (argc > 3 && _wcsicmp(argv[3], L"fastsail") == 0);
+    int sailStep = 0;
+    bool sailMidOk = false, sailAfterOk = false;
+    float sailWorstY = 1.0f, sailFovHi = 0.0f;  // the drawn view's least y (1 = ahead), the drawn lens' most change
     const bool sneakTest = sneakOffTest || hangTest || airStepTest || crouchLoadTest || takedownTest || lookDownTest ||
                            (argc > 3 && _wcsicmp(argv[3], L"sneak") == 0);
     // "head" (0.3.1, HideHead): the character's mesh holder (character +0x158, here the body skeleton's first object with
@@ -524,6 +550,10 @@ int wmain(int argc, wchar_t** argv) {
         *reinterpret_cast<const void***>(trackers + 0x100) = g_vtProjectile;
         *reinterpret_cast<uint8_t**>(g_camDataRun + 0x6D0) = trackers;
         *reinterpret_cast<uint8_t**>(g_camDataArrow + 0x6D0) = trackers + 0x100;
+        g_camDataSail = alloc(0x1000);  // its offsets: "Trireme Travel ACD" as Ascension ships it; no tracker
+        *reinterpret_cast<uint8_t**>(g_camDataSail + 0x5B0) = offs + 0x400;
+        static const float kSail[12] = {4.0f, -27.5f, -8.0f, 4.0f, -27.5f, -8.0f, -4.0f, -45.0f, -8.0f, -34.0f, -27.5f, -8.0f};
+        for (int i = 0; i < 36; ++i) reinterpret_cast<float*>(offs + 0x410)[i] = kSail[i % 12];
         for (int i = 0; i < 36; ++i) {
             reinterpret_cast<float*>(offs + 0x10)[i] = i % 3 == 1 ? -4.0f : 0.0f;          // (0, -4, 0)
             reinterpret_cast<float*>(offs + 0x210)[i] = i % 3 == 1 ? -1.5f : i % 3 ? 0.2f : 0.0f;  // (0, -1.5, 0.2)
@@ -1099,6 +1129,125 @@ int wmain(int argc, wchar_t** argv) {
                             "1.700)\n", d[0], d[1], rz);
             }
         }
+        if (flipTest || jumpHeadTest) {
+            const ULONGLONG ms = GetTickCount64() - t0;
+            const float* dq = reinterpret_cast<float*>(g_cam + 0xA0);
+            auto drawnView = [&](float out[3]) {  // (0, 1, 0) turned by the drawn rotation (x, y, z, w)
+                const float x = dq[0], y = dq[1], z = dq[2], w = dq[3];
+                out[0] = 2 * (x * y - w * z), out[1] = 1 - 2 * (x * x + z * z), out[2] = 2 * (y * z + w * x);
+            };
+            auto pitchHead = [&](float deg) {  // the head bone turns about the model's +X (the body's right)
+                const float a = deg * 3.14159265f / 360.0f, rx = std::sin(a), rw = std::cos(a);
+                const BoneRef e = E(bodyC, 37);
+                const float x = e[0], y = e[1], z = e[2], w = e[3];  // (rx, 0, 0, rw) * q
+                e[0] = rw * x + rx * w, e[1] = rw * y - rx * z, e[2] = rw * z + rx * y, e[3] = rw * w - rx * x;
+            };
+            float v[3];
+            if (flipStep >= 1 && takeStep == 0 && ms >= 8600) pitchHead(-40.0f), ++takeStep;
+            else if (takeStep == 1 && ms >= 8800) {
+                drawnView(v);
+                flipTakeOffOk = v[1] > 0.98f;
+                std::printf("t=8.8s the head pitched 40 degrees down in the take-off: drawn view %.2f %.2f %.2f (not followed: ahead)\n",
+                            v[0], v[1], v[2]);
+                ++takeStep;
+            } else if (takeStep == 2 && ms >= 8900) pitchHead(40.0f), ++takeStep;
+            if (flipStep == 0 && ms >= 8500) {
+                const float* d = reinterpret_cast<float*>(g_cam + 0x90);
+                flipOnHeadOk = std::fabs(d[0] - 100.55f) < 0.01f && std::fabs(d[1] - 200.10f) < 0.01f && std::fabs(d[2] - 51.70f) < 0.01f;
+                std::printf("t=8.5s drawn camera %.3f %.3f %.3f (on the head: 100.550 200.100 51.700)\n", d[0], d[1], d[2]);
+                SetState(0x04, false), SetState(0x05, false), SetState(0x0F, true), SetState(flipTest ? 0x31 : 0x03, true);
+                std::printf("t=8.5s %s\n", flipTest ? "a high fall (0x0F 0x31)" : "a plain jump (0x03 0x0F)");
+                ++flipStep;
+            } else if (flipStep == 1 && ms >= 9000) {
+                if (flipTest) SetState(0x31, false), SetState(0x32, true);
+                ++flipStep;
+            } else if (flipStep == 2 && ms >= 9200) {
+                pitchHead(-90.0f);
+                ++flipStep;
+            } else if (flipStep == 3 && ms >= 9500) {
+                drawnView(v);
+                flipMidOk = flipFollows ? v[2] < -0.9f : v[1] > 0.98f;
+                std::printf("t=9.5s the head pitched 90 degrees down: drawn view %.2f %.2f %.2f (%s)\n", v[0], v[1], v[2],
+                            flipFollows ? "followed: down" : "not followed: ahead");
+                ++flipStep;
+            } else if (flipStep == 4 && ms >= 9800) {
+                pitchHead(90.0f);
+                ++flipStep;
+            } else if (flipStep == 5 && ms >= 10000) {
+                SetState(0x0F, false), SetState(0x31, false), SetState(0x32, false), SetState(0x03, false);
+                SetState(0x04, true), SetState(0x3F, true);
+                std::printf("t=10s landing (0x04 0x3F)\n");
+                ++flipStep;
+            } else if (flipStep == 6 && ms >= 10300) {
+                pitchHead(-90.0f);
+                ++flipStep;
+            } else if (flipStep == 7 && ms >= 10600) {
+                drawnView(v);
+                flipRollOk = v[1] > 0.98f;
+                std::printf("t=10.6s the landing roll: drawn view %.2f %.2f %.2f (%s)\n", v[0], v[1], v[2],
+                            "not followed: ahead");
+                ++flipStep;
+            } else if (flipStep == 8 && ms >= 10800) {
+                pitchHead(90.0f);
+                ++flipStep;
+            } else if (flipStep == 9 && ms >= 11000) {
+                SetState(0x3F, false), SetState(0x05, true);
+                ++flipStep;
+            } else if (flipStep == 10 && ms >= 12000) {
+                drawnView(v);
+                flipAfterOk = v[1] > 0.98f;
+                std::printf("t=12s moving freely again: drawn view %.2f %.2f %.2f (the game's: ahead)\n", v[0], v[1], v[2]);
+                ++flipStep;
+            }
+        }
+        if (fastSailTest) {
+            const ULONGLONG ms = GetTickCount64() - t0;
+            const float* d = reinterpret_cast<float*>(g_cam + 0x90);
+            const float* dq = reinterpret_cast<float*>(g_cam + 0xA0);
+            // as the game does it: the setup read from 9 s; its camera goes out (3 -> 27 m back, 1.6 -> 8 m up, 4 m
+            // right) and its lens narrows (1.0 -> 0.9) over 0.8 s; from 11 s the way back over 0.8 s, the setup still
+            // read until 11.8 s, the lens back by 12.2 s
+            auto sailCam = [&](float k, float lens) {
+                cam[0x60 / 4] = kRoot[0] + 4.0f * k, cam[0x64 / 4] = kRoot[1] - 3.0f - 24.0f * k;
+                cam[0x68 / 4] = kRoot[2] + 1.6f + 6.4f * k, cam[0x80 / 4] = lens;
+            };
+            if (ms >= 9000 && ms < 11800) {
+                g_fastSailing = true;
+                const float k = ms < 11000 ? (std::min)(1.0f, (ms - 9000) / 800.0f) : (std::max)(0.0f, 1.0f - (ms - 11000) / 800.0f);
+                sailCam(k, 1.0f - 0.1f * k);
+            } else if (ms >= 11800 && ms < 12200) {
+                g_fastSailing = false;
+                sailCam(0.0f, 0.9f + 0.1f * (ms - 11800) / 400.0f);
+            } else if (g_fastSailing || (ms >= 12200 && ms < 12300)) {
+                g_fastSailing = false;
+                sailCam(0.0f, 1.0f);
+            }
+            // the drawn view through it all: as the game's (ahead), no swing (the old "views meet" turn: tens of degrees)
+            // (setting off: only while the game's camera is still close - from 15 m out the view is the game's)
+            if (ms >= 8800 && ms < 13000 && (!fastSailOffTest || std::fabs(d[1] - 200.10f) < 0.01f)) {
+                const float x = dq[0], z = dq[2];
+                sailWorstY = (std::min)(sailWorstY, 1 - 2 * (x * x + z * z));
+                if (ms >= 9000 && ms < 12200) sailFovHi = (std::max)(sailFovHi, std::fabs(*reinterpret_cast<float*>(g_cam + 0xB0) - 1.0f));
+            }
+            if (sailStep == 0 && ms >= 8000) {
+                SetState(0x04, false), SetState(0x05, false), SetState(0x23, true), SetState(0x25, true), SetState(0x53, true);
+                std::printf("t=8s on the big ship (0x23 0x25 0x53)\n");
+                ++sailStep;
+            } else if (sailStep == 1 && ms >= 10000) {
+                const float x = dq[0], z = dq[2];
+                const float vy = 1 - 2 * (x * x + z * z);  // (0, 1, 0) turned by the drawn rotation: its y
+                sailMidOk = fastSailOffTest ? std::fabs(d[1] - (kRoot[1] - 27.0f)) < 0.01f
+                                            : std::fabs(d[0] - 100.55f) < 0.01f && std::fabs(d[1] - 200.10f) < 0.01f &&
+                                                  std::fabs(d[2] - 51.70f) < 0.01f && vy > 0.9999f;
+                std::printf("t=10s fast sailing: drawn camera %.3f %.3f %.3f, view y %.5f (%s)\n", d[0], d[1], d[2], vy,
+                            fastSailOffTest ? "the game's, 27 m behind" : "on the head 100.550 200.100 51.700, along the game's view");
+                ++sailStep;
+            } else if (sailStep == 2 && ms >= 12000) {
+                sailAfterOk = std::fabs(d[0] - 100.55f) < 0.01f && std::fabs(d[1] - 200.10f) < 0.01f && std::fabs(d[2] - 51.70f) < 0.01f;
+                std::printf("t=12s sailing normally: drawn camera %.3f %.3f %.3f (on the head)\n", d[0], d[1], d[2]);
+                ++sailStep;
+            }
+        }
         if (talkTest) {
             const ULONGLONG ms = GetTickCount64() - t0;
             const float* d = reinterpret_cast<float*>(g_cam + 0x90);
@@ -1382,7 +1531,8 @@ int wmain(int argc, wchar_t** argv) {
     g_run = false;
     WaitForSingleObject(ct, 1000);
     // (the full-body scenes sit on the body's head spot, not on the 12-bone skeleton's: that check is not theirs)
-    if (!(printTest || rideTest || swimTest || talkTest || pickTest || sneakTest)) std::printf("head camera %s\n", ok ? "OK" : "FAIL");
+    if (!(printTest || rideTest || swimTest || talkTest || pickTest || sneakTest || flipTest || jumpHeadTest || fastSailTest))
+        std::printf("head camera %s\n", ok ? "OK" : "FAIL");
     if (aimTest) std::printf("aim line %s\n", aimOk ? "OK" : "FAIL");
     if (aimGameTest && !arrowTest && !airKillTest) {
         std::printf("game camera on the head while aiming %s\n", aimGameOk ? "OK" : "FAIL");
@@ -1416,6 +1566,33 @@ int wmain(int argc, wchar_t** argv) {
                               LogHas(logPath, "the predator arrow (the game's camera followed a projectile");
         std::printf("the arrow told by the game's own camera target (the log) %s\n", nativeOk ? "OK" : "FAIL");
         ok = ok && nativeOk;
+    }
+    if (flipTest || jumpHeadTest) {
+        const std::wstring logPath = dir + L"\\TrueFirstPersonCamera.log";
+        const bool logOk = flipFollows ? LogHas(logPath, "high fall: the view follows the head") && LogHas(logPath, "high fall over")
+                                    : !LogHas(logPath, "high fall:");
+        const bool takeOk = takeStep < 2 || flipTakeOffOk;  // (the plain jump has its own check: never followed)
+        std::printf("%s: on the head before %s, take-off %s, mid-air %s, landing roll %s, afterwards the game's view %s, the log %s\n",
+                    flipOffTest ? "a high fall, the setting off: never followed" : flipTest ? "a high fall: the view follows the flip"
+                                   : "a plain jump: the view never follows the head",
+                    flipOnHeadOk ? "OK" : "FAIL", takeOk ? "OK" : "FAIL", flipMidOk ? "OK" : "FAIL", flipRollOk ? "OK" : "FAIL",
+                    flipAfterOk ? "OK" : "FAIL", logOk ? "OK" : "FAIL");
+        ok = flipOnHeadOk && takeOk && flipMidOk && flipRollOk && flipAfterOk && logOk;
+    }
+    if (fastSailTest) {
+        const std::wstring logPath = dir + L"\\TrueFirstPersonCamera.log";
+        const bool logOk = fastSailOffTest ? !LogHas(logPath, "first person kept") && LogHas(logPath, "fast sailing started")
+                                           : LogHas(logPath, "fast sailing: the game's camera is on its fast-sailing setup") &&
+                                                 LogHas(logPath, "fast sailing started") && LogHas(logPath, "fast sailing over");
+        const bool aimOk = !LogHas(logPath, "aiming started");
+        const bool steadyOk = sailWorstY > 0.9994f && sailFovHi < 0.005f;
+        std::printf("8.8-13 s: the drawn view's least y %.5f (ahead: 1; 0.9994 = 2 degrees), the drawn lens off the usual by up to %.3f\n",
+                        sailWorstY, sailFovHi);
+        std::printf("%s: during %s, afterwards %s, the log %s\n",
+                    fastSailOffTest ? "fast sailing, setting off: the game's camera" : "fast sailing: first person kept",
+                    sailMidOk ? "OK" : "FAIL", sailAfterOk ? "OK" : "FAIL", logOk ? "OK" : "FAIL");
+        std::printf("not taken for aiming %s, no swing and the usual lens %s\n", aimOk ? "OK" : "FAIL", steadyOk ? "OK" : "FAIL");
+        ok = sailMidOk && sailAfterOk && logOk && aimOk && steadyOk;
     }
     if (airKillTest) {
         std::printf("an air assassination (far camera, the feet falling, no deep zoom): first person kept %s, still kept "

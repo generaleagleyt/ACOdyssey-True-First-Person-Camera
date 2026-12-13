@@ -71,6 +71,11 @@ SCENES = {
     'airstep': (14, BODY, {}),
     'crouchload': (14, BODY, {}),
     'takedown': (14, BODY, {}),   # a takedown: steady turns lets go (the game's states 0x05 off, 0x15 on)
+    'flip': (14, dict(BODY, FollowHeadInFalls='1'), {}),  # a high fall (0x31 / 0x32): the view follows the flip, not the take-off or the landing roll
+    'flipoff': (14, BODY, {}),    # the same, the setting as it comes (off): never followed
+    'jumphead': (14, dict(BODY, FollowHeadInFalls='1'), {}),  # a plain jump (0x03 0x0F): the view never follows the head
+    'fastsail': (14, BODY, {}),   # the big ship's fast sailing (the game's Trireme Travel camera, 27 m out): first person kept
+    'fastsailoff': (14, dict(BODY, FastSailFirstPerson='0'), {}),  # the same, setting off: the game's camera
     'lookdown': (14, BODY, {}),   # looking down at the body: steady turns eases off  # the game's camera still beside the body: the view axis is the game's (+Y), not learnt  # SteadyTurns: 0.6 s in the air (0x04 off, 0x0F on), the head low: kept; not swimming
     'head': (20, {}, {}),  # HideHead: records taken in first person, given back at once (menus, a rebuilt proxy)
 }
@@ -82,7 +87,8 @@ AREAS = {
     'riding': ['ride', 'swim'],                  # the forward offsets by speed, swimming and diving
     'dialogue': ['talk', 'talkgame', 'talkcut'],
     'fade': ['fade'],                            # NoSceneryFade
-    'turns': ['sneak', 'sneakoff', 'hang', 'airstep', 'crouchload', 'takedown', 'lookdown'],  # SteadyTurns, the view axis
+    'turns': ['sneak', 'sneakoff', 'hang', 'airstep', 'crouchload', 'takedown', 'lookdown', 'flip', 'flipoff', 'jumphead',
+              'fastsail', 'fastsailoff'],  # SteadyTurns, the view axis, the experiments
     'head': ['head'],                            # HideHead
 }
 SMOKE = ['print']

@@ -41,6 +41,14 @@ constexpr int kLanding = 0x3F;  // with 0x04, the moment after a jump or a drop 
 // A takedown (assassination) in progress: on for each of 5 in the test-2 log (sneaking, standing, from the air), with
 // 0x16; 0x54 too for the sneaking one. The game's camera narrows its view and swings out meanwhile.
 constexpr int kTakedown = 0x15;
+// A high fall (sail/fall test 2, 2026-12-13: 4 of 4 jumps from tall places, with 0x0F): 0x31 for the first ~0.75 s,
+// then 0x32 until the landing (0x04 0x3F). Plain jumps and drops are 0x03 0x0F only. The mid-air flip comes in the
+// last ~0.5 s of 0x32; a landing roll follows in 0x3F (the head's pitch goes all the way round in both).
+constexpr int kHighFall = 0x31;
+constexpr int kHighFallLate = 0x32;
+// On the big ship (sail tests, 2026-12-13): 0x23 0x25 0x53 on together while sailing (0x04 0x05 off); fast sailing
+// changes none of them (only the camera's setup). 0x53 is the one tested.
+constexpr int kOnShip = 0x53;
 // Every state that is on (for the log), read without the game's lock (read-only, a torn read is only a wrong log
 // line); camera thread only (it calls the game's lookup). False = no state object.
 bool Read(uintptr_t character, uint64_t mask[2]);
