@@ -36,7 +36,7 @@
 #include "overlay.h"
 #include "startup.h"
 
-#define HEADCAM_VERSION "0.3.2"
+#define HEADCAM_VERSION "0.3.3"
 
 namespace {
 

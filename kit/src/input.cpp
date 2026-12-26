@@ -41,6 +41,7 @@ std::atomic<bool> g_capture{false}, g_captureMove{false};
 std::atomic<int> g_wheel{0};  // WHEEL_DELTA units
 std::atomic<long> g_moveX{0}, g_moveY{0};
 std::atomic<bool> g_moveSeen{false};
+std::atomic<bool> g_passMove{false};  // SetMovementPass: movement reaches the game for now
 
 // Mouse buttons: the raw-input "pressed" / "released" flags for each virtual-key code.
 struct MouseButton {
@@ -93,7 +94,7 @@ void Filter(RAWINPUT* ri, UINT r) {
             // Movement (relative only: an absolute position, as from a remote desktop, can't be "no movement").
             if (g_captureMove.load(std::memory_order_relaxed) && !(m.usFlags & MOUSE_MOVE_ABSOLUTE)) {
                 g_moveSeen.store(true, std::memory_order_relaxed);
-                if (m.lLastX || m.lLastY) {
+                if ((m.lLastX || m.lLastY) && !g_passMove.load(std::memory_order_relaxed)) {
                     g_moveX.fetch_add(m.lLastX, std::memory_order_relaxed);
                     g_moveY.fetch_add(m.lLastY, std::memory_order_relaxed);
                     m.lLastX = m.lLastY = 0;
@@ -158,6 +159,8 @@ void SetCapture(bool on, bool movement) {
     }
     if (g_capture.exchange(on) != on) g_wheel.store(0);
 }
+
+void SetMovementPass(bool on) { g_passMove.store(on, std::memory_order_relaxed); }
 
 float TakeWheel() { return static_cast<float>(g_wheel.exchange(0)) / WHEEL_DELTA; }
 

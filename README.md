@@ -110,7 +110,7 @@ For players: released on Nexus: [True First Person Camera](https://www.nexusmods
 | `src/main.cpp` | Settings (`kDefaultIni`, the one place defaults live), the camera (`OnCamera`), head tracking, the worker thread, the info box |
 | `src/bones.cpp` | The skeleton search by shape (fallback) |
 | `src/camhook.cpp` | Finding and hooking the game's camera copy |
-| `src/character.cpp` | The player's character and its matrix |
+| `src/character.cpp` | The player's character and its matrix (through the game's current world when the usual link to the hero holds other data) |
 | `src/nearfade.cpp` | Scenery near the camera stays solid (the game's PassParams constant buffer) |
 | `src/gamestates.cpp` | The player's game states (on foot, moving freely, in a dialogue, in water, a high fall, on the ship...), asked the game's own way |
 | `src/camtarget.cpp` | Which camera setup the game uses (the predator arrow, fast sailing) |
@@ -119,7 +119,7 @@ For players: released on Nexus: [True First Person Camera](https://www.nexusmods
 | `data/ModMenu/True First Person Camera.ini` | The ACO Mod Menu page (goes to `plugins\ModMenu\`) |
 | `test/testhost.cpp` | The stand-in: a fake character, skeleton and camera copy that loads the `.asi` |
 
-Kit modules (the ACO Mod Kit, copied into `kit\`): log, sigscan, startup, overlay, gamesettings, input, callwatch.
+Kit modules (the ACO Mod Kit, copied into `kit\`): log, sigscan, startup, overlay, gamesettings, input, callwatch, herolink.
 
 ## Building
 

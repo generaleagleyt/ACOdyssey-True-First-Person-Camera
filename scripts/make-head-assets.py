@@ -2,8 +2,9 @@
 and whether it is worn on the head (head, hair, beard, eyes, teeth, eyelashes, helmets, hoods...). Read-only on the game.
 
 Usage: python scripts/make-head-assets.py [index.tsv]
-The index is the table of contents of every .forge (forge, file id, type id, size, offset, name), made by the Survival
-mod's tools/forge_index.py (default: G:/Claud Temp/ACO Survival Mod/tools/odyssey_index.tsv).
+The index is the table of contents of every .forge (forge, file id, type id, size, offset, name), made by the author's
+forge indexing tool (not part of this repository; default: odyssey_index.tsv in the Survival mod's tools folder,
+when that project is next to this one).
 
 "On the head" is decided by the asset's name (Ubisoft's naming: ACD_CH<sex>_<group>_<slot><nn>_..., slot H = headwear,
 S = hair / beard / eyebrows, B01 pieces = the head itself and its eyes, teeth, eyelashes...). Rules below; the
@@ -12,7 +13,7 @@ generated file lists the head ones first so the result is easy to check.
 import os, re, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-INDEX = sys.argv[1] if len(sys.argv) > 1 else r'G:/Claud Temp/ACO Survival Mod/tools/odyssey_index.tsv'
+INDEX = sys.argv[1] if len(sys.argv) > 1 else os.path.join(HERE, '..', '..', 'ACO Survival Mod', 'tools', 'odyssey_index.tsv')
 OUT = os.path.join(HERE, '..', 'src', 'headassets.h')
 LODSELECTOR = '51DC6B80'  # crc32("LODSelector")
 MESH = '415D9568'         # crc32("Mesh"): a piece's meshes are named <LODSelector name>_LOD<n>

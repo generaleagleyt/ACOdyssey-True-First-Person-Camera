@@ -175,6 +175,12 @@ LRESULT CALLBACK MenuProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             case WM_MOUSEWHEEL:
             case WM_MOUSEHWHEEL:
                 return 0;
+            case WM_SETFOCUS:
+            case WM_KILLFOCUS: {  // ImGui forgets held keys when the window loses focus (Alt-Tab's Alt goes elsewhere)
+                std::lock_guard<std::mutex> lock(g_queueLock);
+                if (g_queue.size() < 256) g_queue.push_back({m, w, l});
+                break;  // the game gets them too
+            }
             default:
                 break;
         }
@@ -192,7 +198,13 @@ void FeedQueuedKeys() {
         std::lock_guard<std::mutex> lock(g_queueLock);
         q.swap(g_queue);
     }
-    if (!g_menuInput.load(std::memory_order_relaxed)) return;
+    // A key let go while no menu took input never reached ImGui, which then keeps it held: the Esc that closed a
+    // menu went on "repeating" and ended typing in a text box at once (Mod Menu 1.2.0). Each menu starts with none.
+    static bool wasOn = false;
+    const bool on = g_menuInput.load(std::memory_order_relaxed);
+    if (on && !wasOn) ImGui::GetIO().ClearInputKeys();
+    wasOn = on;
+    if (!on) return;
     for (const QueuedMsg& e : q) ImGui_ImplWin32_WndProcHandler(g_hwnd, e.msg, e.w, e.l);
 }
 

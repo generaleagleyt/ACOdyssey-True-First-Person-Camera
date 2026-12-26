@@ -1,6 +1,7 @@
 // The player's character and its world matrix (same method as the kit's player module, without its health hooks).
 #include "common.h"
 
+#include "herolink.h"
 #include "log.h"
 #include "sigscan.h"
 
@@ -67,6 +68,7 @@ bool InitCharacter() {
     }
     g_dataGlobal = at + 7 + *reinterpret_cast<const int32_t*>(at + 3);
     LOG("character: player data pointer at exe+0x%llX", static_cast<unsigned long long>(g_dataGlobal - ExeBase()));
+    herolink::Init();  // the second way to the hero, for when the usual link is empty
     return true;
 }
 
@@ -77,9 +79,12 @@ uintptr_t Character() {
     if (!data) return 0;
     const uintptr_t handle = ReadPtr(data + kHandleOffset);
     uint32_t flags = 0;
-    if (!Read(handle + kHandleFlags, &flags, sizeof flags) || !(flags & kHandleValidBit)) return 0;
-    const uintptr_t ch = ReadPtr(handle);
-    return Valid(ch) ? ch : 0;
+    if (Read(handle + kHandleFlags, &flags, sizeof flags) && (flags & kHandleValidBit)) {
+        const uintptr_t ch = ReadPtr(handle);
+        if (Valid(ch) && herolink::Plausible(ch)) return ch;
+    }
+    // On some game starts the usual link holds other data: then the game's own way, through the current world.
+    return herolink::FromWorld(data, "character");
 }
 
 namespace {

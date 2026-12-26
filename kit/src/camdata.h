@@ -4,7 +4,7 @@
 // One object per camera situation and angle; about 500 exist from the title screen on.
 //
 // Objects are found by their class (vtable + header), never by the numbers they hold: memory that merely holds
-// similar numbers is other game data (writing to it crashed the game, ACO Research 1.1.0).
+// similar numbers is other game data (writing to it crashed the game).
 #include <windows.h>
 
 #include <cstdint>

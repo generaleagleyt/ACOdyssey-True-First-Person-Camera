@@ -12,3 +12,6 @@ research/
 
 # Ships inside the release zip (goes to Nexus, not GitHub)
 release/README.txt
+
+# Python cache
+__pycache__/

@@ -7,6 +7,8 @@
 //   +0x140   the player's stat calculator: the max-health routine gets it only for the player
 //   +0x1A50  a handle to the player's character in the world: [handle] = character, valid while
 //            bit 31 of the dword at handle+8 is set (the game's own check; also the trainer's).
+//            On some game starts this place holds other data; then the character is found the game's own
+//            way, through the current world's player record (the herolink module: add it to aco_kit_use).
 // The character's world position is a 4x4 matrix inside it; its offset is found at runtime (the
 // first time a character is seen) and written to the log. See the developer notes.
 #include <cstdint>

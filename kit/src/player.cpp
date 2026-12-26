@@ -13,6 +13,7 @@
 #include <string>
 #include <vector>
 
+#include "herolink.h"
 #include "inventory.h"
 #include "log.h"
 #include "sigscan.h"
@@ -378,9 +379,10 @@ bool Init() {
         return false;
     }
     LOG("player: player data pointer at exe+0x%llX", static_cast<unsigned long long>(g_dataGlobal - Base()));
+    herolink::Init();  // the second way to the hero, for when the usual link is empty
     FindFireClasses(exe);
     int count = 0;
-    bool hooked = false;  // another plugin (e.g. ACO Research) hooked the routine first
+    bool hooked = false;  // another plugin hooked the routine first
     const uintptr_t fn = sigscan::FindFunction(kSigMaxHealth, &count, &hooked);
     if (hooked) LOG("player: max-health routine is already hooked by another plugin; hooking after it");
     if (count == 1) {
@@ -424,14 +426,21 @@ bool Init() {
     return true;
 }
 
-uintptr_t Character() {
-    const uintptr_t data = Data();
-    if (!data) return 0;
+// The character through the usual link (player data + 0x1A50), or 0.
+uintptr_t UsualCharacter(uintptr_t data) {
     const uintptr_t handle = ReadPtr(data + kHandleOffset);
     uint32_t flags = 0;
     if (!Read(handle + kHandleFlags, &flags, sizeof flags) || !(flags & kHandleValidBit)) return 0;
     const uintptr_t ch = ReadPtr(handle);
-    return Valid(ch) ? ch : 0;
+    return Valid(ch) && herolink::Plausible(ch) ? ch : 0;
+}
+
+uintptr_t Character() {
+    const uintptr_t data = Data();
+    if (!data) return 0;
+    if (const uintptr_t ch = UsualCharacter(data)) return ch;
+    // On some game starts the usual link holds other data: then the game's own way, through the current world.
+    return g_test ? 0 : herolink::FromWorld(data, "player");
 }
 
 bool g_positionEverFound = false;
@@ -791,8 +800,9 @@ void LogState(const char* why) {
     if (Health(base, max)) std::snprintf(hp, sizeof hp, "base %d, max %.0f", base, max);
     int cur = 0, top = 0;
     if (CurrentHealth(cur, top)) std::snprintf(hp + std::strlen(hp), sizeof hp - std::strlen(hp), ", now %d/%d", cur, top);
-    LOG("player (%s): data %p, character %p, position %s, health %s", why, reinterpret_cast<void*>(data),
-        reinterpret_cast<void*>(ch), pos, hp);
+    LOG("player (%s): data %p, character %p (usual link %p, current world's record %p), position %s, health %s", why,
+        reinterpret_cast<void*>(data), reinterpret_cast<void*>(ch), reinterpret_cast<void*>(data ? UsualCharacter(data) : 0),
+        reinterpret_cast<void*>(data && !g_test ? herolink::Peek(data) : 0), pos, hp);
 }
 
 }  // namespace player

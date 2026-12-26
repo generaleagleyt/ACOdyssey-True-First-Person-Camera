@@ -3,7 +3,7 @@
 #     plugins\TrueFirstPersonCamera.asi
 #     plugins\ModMenu\True First Person Camera.ini   (the ACO Mod Menu page; TrueFirstPersonCamera.ini is written
 #                                                    on first start, so an update never replaces the player's)
-#     README.txt                        (release\README.txt, only if it exists: not shipped since 0.1)
+# No README.txt: the player's readme is the mod's Nexus description (dist\Nexus-description.txt).
 #     THIRD-PARTY-LICENSES.txt
 # Run after building: cmake --build build --config Release
 $ErrorActionPreference = "Stop"
@@ -19,9 +19,6 @@ $plugins = New-Item -ItemType Directory -Force (Join-Path $stage "plugins")
 Copy-Item $asi $plugins
 $menu = New-Item -ItemType Directory -Force (Join-Path $plugins "ModMenu")
 Copy-Item (Join-Path $root "data\ModMenu\True First Person Camera.ini") $menu
-# The player README ships on the Nexus page (the user took it out of the 0.1 zip); added only if one exists.
-$readme = Join-Path $root "release\README.txt"
-if (Test-Path $readme) { Copy-Item $readme $stage }
 
 # The licences of the two libraries built into TrueFirstPersonCamera.asi (their notices must ship with the plugin).
 $kit = if (Test-Path (Join-Path (Split-Path $root -Parent) "ACO Mod Kit\kit.cmake")) { Join-Path (Split-Path $root -Parent) "ACO Mod Kit" } else { Join-Path $root "kit" }

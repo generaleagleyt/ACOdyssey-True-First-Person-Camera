@@ -14,7 +14,7 @@ std::wstring PluginDir();
 // launcher copy never gets a window): nullptr after `maxSeconds` means "launcher copy, do nothing".
 HWND WaitForGameWindow(int maxSeconds = 600);
 
-// Plugins that hook the same game functions (Survival Mode, the ACO Mod Menu, ACO Research) set their hooks up one
+// Plugins that hook the same game functions (Survival Mode and the ACO Mod Menu, for example) set their hooks up one
 // at a time: one plugin copying a function's first bytes while another writes its jump there could copy half of
 // each. Hold one of these while installing hooks.
 class HookSetupLock {
